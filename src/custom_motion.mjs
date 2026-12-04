@@ -1,10 +1,13 @@
 import { AnimationClip, Euler, Quaternion, QuaternionKeyframeTrack, VectorKeyframeTrack, MathUtils } from 'three';
 import { mannequinJoints } from './mannequin.mjs';
-import { clampPose } from './joint_limits.mjs';
+import { clampPose, limitsFor } from './joint_limits.mjs';
 import { normalizePolish, polishFrames } from './motion_polish.mjs';
+import { retargetClips } from './motions.mjs';
+import { applyFingerPose } from './skin.mjs';
 
 export const CUSTOM_PREFIX = 'u/';
 const jointNames = new Set(mannequinJoints().filter(j => j.name !== 'Root').map(j => j.name));
+const knownJoint = name => jointNames.has(name) || (/^(Left|Right)/.test(name) && !!limitsFor(name));
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const vector = value => Array.isArray(value) && value.length === 3 && value.every(Number.isFinite);
 const bound = (value, min, max) => Math.max(min, Math.min(max, value));
@@ -13,7 +16,7 @@ const copyState = state => ({ pose: Object.fromEntries(Object.entries(state.pose
   hips: [...state.hips] });
 const cleanState = value => ({
   pose: clampPose(Object.fromEntries(Object.entries(record(value?.pose) ? value.pose : {})
-    .filter(([name, angles]) => jointNames.has(name) && vector(angles)).map(([name, angles]) => [name, [...angles]]))),
+    .filter(([name, angles]) => knownJoint(name) && vector(angles)).map(([name, angles]) => [name, [...angles]]))),
   hips: vector(value?.hips) ? [...value.hips] : [0, 0, 0],
 });
 
@@ -62,7 +65,13 @@ function interpolate(motion, time) {
   if (motion.ease === 'ease') alpha = alpha * alpha * (3 - 2 * alpha);
   const pose = {};
   for (const name of new Set([...Object.keys(a.pose), ...Object.keys(b.pose)])) {
-    const q = rotation(a.pose[name] ?? [0, 0, 0]).slerp(rotation(b.pose[name] ?? [0, 0, 0]), alpha).normalize();
+    const from = a.pose[name] ?? [0, 0, 0], to = b.pose[name] ?? [0, 0, 0];
+    // 指は曲げと開きを補間したときも、ねじりの角度を保つ。
+    if (!jointNames.has(name)) {
+      pose[name] = from.map((value, index) => MathUtils.lerp(value, to[index], alpha));
+      continue;
+    }
+    const q = rotation(from).slerp(rotation(to), alpha).normalize();
     const euler = new Euler().setFromQuaternion(q, 'XYZ');
     pose[name] = [euler.x, euler.y, euler.z].map(MathUtils.radToDeg);
   }
@@ -107,8 +116,9 @@ export function setKeyState(motion, index, state) {
   return result;
 }
 
-export function buildCustomClip(motion, joints, { fps = 30 } = {}) {
+export function buildCustomClip(motion, body, { fps = 30 } = {}) {
   if (!Number.isFinite(fps) || fps <= 0) throw new Error('コマ数は正の有限数にしてください');
+  const { joints, extraJoints, extraBones } = Array.isArray(body) ? { joints: body } : body;
   const normalized = normalizeCustomMotion(motion);
   const byName = new Map(joints.map(j => [j.name, j]));
   const names = ['Root', ...jointNames];
@@ -121,12 +131,23 @@ export function buildCustomClip(motion, joints, { fps = 30 } = {}) {
     if (time > times.at(-1)) times.push(time);
   }
   times.push(end);
-  const rotations = new Map(names.map(name => [name, []]));
+  const extraNames = (extraJoints?.map(({ name }) => name) ?? Object.keys(extraBones ?? {})).filter(knownJoint);
+  const fingerTargets = Object.fromEntries(extraNames.map(name => [name, { quaternion: new Quaternion() }]));
+  const rotations = new Map([...names, ...extraNames].map(name => [name, []]));
   const positions = [];
   const hipsRest = byName.get('Hips').position.map((v, axis) => v - byName.get('Root').position[axis]);
   for (let i = 0; i < times.length; i++) {
     const state = interpolate(normalized, i === times.length - 1 ? duration : times[i]);
-    for (const [name, output] of rotations) rotation(state.pose[name] ?? [0, 0, 0]).toArray(output, output.length);
+    for (const name of names) {
+      const output = rotations.get(name);
+      rotation(state.pose[name] ?? [0, 0, 0]).toArray(output, output.length);
+    }
+    const fingerPose = Object.fromEntries(extraNames.filter(name => state.pose[name]).map(name => [name, state.pose[name]]));
+    applyFingerPose(fingerTargets, fingerPose, extraJoints);
+    for (const name of extraNames) {
+      const output = rotations.get(name);
+      fingerTargets[name].quaternion.toArray(output, output.length);
+    }
     positions.push(...state.hips.map((v, axis) => v + hipsRest[axis]));
   }
   if (Object.values(normalized.polish).some(value => value > 0)) {
@@ -146,4 +167,16 @@ export function buildCustomClip(motion, joints, { fps = 30 } = {}) {
     ...[...rotations].map(([name, output]) => new QuaternionKeyframeTrack(`${name}.quaternion`, times, output)),
     new VectorKeyframeTrack('Hips.position', times, positions),
   ]);
+}
+
+export function retargetCustomClips(motions, source, joints, options) {
+  const clips = motions.map(motion => buildCustomClip(motion, source));
+  const adjusted = retargetClips({ scene: source.group, clips }, joints, options);
+  // 23関節に接地や角度の調整を当て、同じ骨格で作った指の局所回転を戻す。
+  const fingerTracks = new Set(Object.keys(source.extraBones ?? {}).map(name => `${name}.quaternion`));
+  if (!fingerTracks.size) return adjusted;
+  for (const [index, clip] of adjusted.entries()) {
+    clip.tracks.push(...clips[index].tracks.filter(track => fingerTracks.has(track.name)));
+  }
+  return adjusted;
 }

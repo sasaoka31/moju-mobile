@@ -1,8 +1,8 @@
 import { Vector3, Quaternion, Euler, MathUtils } from 'three';
 import { buildMannequinBody, mannequinJoints, normalizeParams } from './mannequin.mjs';
-import { setPose } from './skin.mjs';
+import { applyFingerPose, setPose } from './skin.mjs';
 import { solvePoseIK } from './pose_ik.mjs';
-import { limitsFor, clampPose } from './joint_limits.mjs';
+import { DEFAULT_LIMITS, limitsFor, clampPose } from './joint_limits.mjs';
 import { mirrorPose } from './keypose.mjs';
 import { mannequinVolumes, penetration, armSamples, legVolumes, legSamples, legPenetration } from './body_volumes.mjs';
 
@@ -31,13 +31,18 @@ const copyState = state => ({
   pose: Object.fromEntries(Object.entries(state?.pose ?? {}).map(([name, angles]) => [name, [...angles]])),
   hips: [...(state?.hips ?? [0, 0, 0])],
 });
-function checkJoint(session, joint) {
-  if (joint === 'Root' || !session.body.bones[joint]) throw new Error(`動かせない関節です: ${joint}`);
+const isFinger = name => /^(Left|Right)/.test(name) && !Object.hasOwn(DEFAULT_LIMITS, name) && !!limitsFor(name);
+function checkJoint(session, joint, includeFingers = false) {
+  const bone = session.body.bones[joint] ?? (includeFingers ? session.body.extraBones?.[joint] : null);
+  if (joint === 'Root' || !bone) throw new Error(`動かせない関節です: ${joint}`);
+  return bone;
 }
 
-export function createPoseSession(params) {
-  const p = normalizeParams(params), body = buildMannequinBody(p);
-  const volumes = mannequinVolumes(p, body.joints);
+export function createPoseSession(paramsOrRig) {
+  const rig = typeof paramsOrRig?.build === 'function' ? paramsOrRig : null;
+  const p = rig ? null : normalizeParams(paramsOrRig);
+  const body = rig ? rig.build() : buildMannequinBody(p);
+  const volumes = rig ? null : mannequinVolumes(p, body.joints);
   const restHips = body.bones.Hips.position.clone();
   const session = {
     body, volumes,
@@ -46,7 +51,17 @@ export function createPoseSession(params) {
       if (!Array.isArray(hips) || hips.length !== 3 || !hips.every(Number.isFinite)) {
         throw new Error('腰の移動は有限の数3つにしてください');
       }
-      setPose(body.bones, state?.pose ?? {}, body.helpers);
+      const anglesByJoint = state?.pose ?? {};
+      if (typeof anglesByJoint !== 'object' || Array.isArray(anglesByJoint)) {
+        throw new Error('ポーズは関節名と角度の組にしてください');
+      }
+      const pose = Object.create(null), fingers = Object.create(null);
+      for (const [name, angles] of Object.entries(anglesByJoint)) {
+        if (!isFinger(name)) pose[name] = angles;
+        else if (body.extraBones?.[name]) fingers[name] = angles;
+      }
+      setPose(body.bones, pose, body.helpers);
+      applyFingerPose(body.extraBones, fingers, body.extraJoints ?? rig?.extraJoints);
       body.bones.Hips.position.copy(restHips).add(new Vector3(...hips));
       body.group.updateMatrixWorld(true);
     },
@@ -61,9 +76,13 @@ export function createPoseSession(params) {
       internals.delete(session);
     },
   };
+  // 取り込んだ体は床に合わせて正規化されている。足首の真下を足裏の採取点にする。
+  const floorSamples = rig ? body.joints.filter(({ name }) => name !== 'Root').map(({ name, position }) => ({
+    bone: body.bones[name], offset: /^(Left|Right)Foot$/.test(name) ? -position[1] : 0,
+  })) : null;
   internals.set(session, {
-    legs: legVolumes(p, body.joints), baseline: [],
-    world: Object.fromEntries(body.joints.map(({ name }) => [name, { position: new Vector3(), quaternion: new Quaternion() }])),
+    floorSamples, baseline: [], legs: rig ? null : legVolumes(p, body.joints),
+    world: rig ? null : Object.fromEntries(body.joints.map(({ name }) => [name, { position: new Vector3(), quaternion: new Quaternion() }])),
   });
   session.apply({ pose: {}, hips: [0, 0, 0] });
   internals.get(session).baseline = depths(session);
@@ -72,7 +91,11 @@ export function createPoseSession(params) {
 
 // 順番を固定し、各採取点の「床・胴・各脚」の元来の重なりだけを差し引く。
 function depths(session) {
-  const { world, legs } = internals.get(session);
+  const { world, legs, floorSamples } = internals.get(session);
+  if (floorSamples) {
+    const point = new Vector3();
+    return floorSamples.map(({ bone, offset }) => Math.max(0, -point.set(0, offset, 0).applyMatrix4(bone.matrixWorld).y));
+  }
   for (const [name, bone] of Object.entries(session.body.bones)) {
     world[name].position.setFromMatrixPosition(bone.matrixWorld);
     world[name].quaternion.setFromRotationMatrix(bone.matrixWorld);
@@ -97,9 +120,9 @@ export function contactDepth(session, state) {
   return Math.max(0, ...depths(session).map((depth, index) => depth - baseline[index]));
 }
 export function jointPosition(session, state, joint) {
-  checkJoint(session, joint);
+  const bone = checkJoint(session, joint, true);
   session.apply(state);
-  return new Vector3().setFromMatrixPosition(session.body.bones[joint].matrixWorld).toArray();
+  return new Vector3().setFromMatrixPosition(bone.matrixWorld).toArray();
 }
 
 // CCD が一直線の経路から折りたためるよう、ひじ・ひざに曲げ始めを作る。
@@ -157,12 +180,18 @@ function restoreFeet(session, state, feet) {
     if (new Vector3().setFromMatrixPosition(bone.matrixWorld).distanceTo(position) >= 0.008) return false;
     const local = bone.parent.getWorldQuaternion(new Quaternion()).invert().multiply(quaternion);
     const euler = new Euler().setFromQuaternion(local, 'XYZ');
-    state.pose[joint] = [euler.x, euler.y, euler.z].map(MathUtils.radToDeg);
+    const angles = [euler.x, euler.y, euler.z].map(MathUtils.radToDeg);
+    if (!session.volumes) {
+      const bounded = clampPose({ [joint]: angles })[joint];
+      if (angles.some((angle, index) => Math.abs(angle - bounded[index]) > 1e-8)) return false;
+    }
+    state.pose[joint] = angles;
   }
   return true;
 }
 
 function positionWalk(session, state, { joint, axis, chain = 1, pinFeet = true }) {
+  checkJoint(session, joint);
   const index = axisIndex(axis);
   const origin = jointPosition(session, state, joint);
   const threshold = contactDepth(session, state) + 0.001;
@@ -349,9 +378,13 @@ function walkAngle(session, state, { joint, axis }, direction, destination) {
   return { state: accepted, value: angle };
 }
 export function angleRange(session, state, options) {
-  checkJoint(session, options.joint);
+  checkJoint(session, options.joint, true);
   const value = state.pose?.[options.joint]?.[axisIndex(options.axis)] ?? 0;
   const [min, max] = limitsFor(options.joint)[options.axis];
+  if (session.body.extraBones?.[options.joint]) {
+    session.apply(state);
+    return { min, max, value };
+  }
   try {
     return { min: walkAngle(session, state, options, -1, min).value,
       max: walkAngle(session, state, options, 1, max).value, value };
@@ -361,6 +394,13 @@ export function rotateJoint(session, state, options) {
   if (!Number.isFinite(options.value)) throw new Error('角度は有限の数にしてください');
   const range = angleRange(session, state, options);
   const destination = Math.max(range.min, Math.min(range.max, options.value));
+  if (session.body.extraBones?.[options.joint]) {
+    const result = copyState(state);
+    result.pose[options.joint] ??= [0, 0, 0];
+    result.pose[options.joint][axisIndex(options.axis)] = destination;
+    session.apply(result);
+    return result;
+  }
   const result = walkAngle(session, state, options, Math.sign(destination - range.value), destination).state;
   session.apply(result);
   return result;
@@ -373,7 +413,17 @@ export function upperJoint(joint, steps) {
 }
 export function mirrorState(state) {
   const result = copyState(state);
-  result.pose = mirrorPose(result.pose);
+  const bodyPose = Object.create(null), fingers = {};
+  for (const [name, angles] of Object.entries(result.pose)) {
+    if (!isFinger(name)) bodyPose[name] = angles;
+    else {
+      const other = name.replace(/^(Left|Right)/, side => side === 'Left' ? 'Right' : 'Left');
+      const [bend, twist, spread] = angles;
+      // 曲げと開きの正方向は左右で鏡写し。指先を向く軸でのねじりだけ反転する。
+      fingers[other] = [bend, twist === 0 ? 0 : -twist, spread];
+    }
+  }
+  result.pose = { ...mirrorPose(bodyPose), ...fingers };
   result.hips[0] = result.hips[0] === 0 ? 0 : -result.hips[0];
   return result;
 }

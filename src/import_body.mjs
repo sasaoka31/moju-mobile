@@ -17,11 +17,84 @@ export const MIXAMO_TO_MOJU = new Map([
 ]);
 
 const mixamoName = name => name.replace(/^mixamorig\d*[:_]?/i, '');
-const copyJoints = joints => joints.map(joint => ({ ...joint, position: [...joint.position] }));
+const copyJoints = joints => joints.map(joint => ({ ...joint, position: [...joint.position],
+  ...(joint.frame && { frame: { bend: [...joint.frame.bend], twist: [...joint.frame.twist], spread: [...joint.frame.spread] } }),
+}));
 const copyMaterial = material => Array.isArray(material)
   ? material.map(item => item.clone()) : material.clone();
 
-function remapWeights(mesh, indices) {
+function fingerDefinitions(sourceBones) {
+  const definitions = [];
+  for (const side of ['Left', 'Right']) {
+    for (const [sourceFinger, finger] of [
+      ['Thumb', 'Thumb'], ['Index', 'Index'], ['Middle', 'Middle'], ['Ring', 'Ring'], ['Pinky', 'Little'],
+    ]) {
+      const sourcePrefix = `${side}Hand${sourceFinger}`;
+      const segments = [1, 2, 3].map(segment => `${sourcePrefix}${segment}`);
+      // 3節そろった指を使い、単独の指骨や collector の4番まである指は手にまとめる。
+      if (segments.some(source => !sourceBones.has(source)) || sourceBones.has(`${sourcePrefix}4`)) continue;
+      let parent = `${side}Hand`;
+      for (const [index, source] of segments.entries()) {
+        const name = `${side}${finger}${index + 1}`;
+        definitions.push({ source, name, parent });
+        parent = name;
+      }
+    }
+    for (let toe = 1; toe <= 5; toe++) {
+      const name = `${side}Toe${toe}`;
+      if (sourceBones.has(name)) definitions.push({ source: name, name, parent: `${side}Toes` });
+    }
+  }
+  return definitions;
+}
+
+function fingerFrame(twist, across, curlToward) {
+  if (twist.lengthSq() < 1e-12) twist.set(0, 0, 1);
+  twist.normalize();
+  const row = across.clone().addScaledVector(twist, -across.dot(twist));
+  if (row.lengthSq() < 1e-12) row.crossVectors(twist, curlToward);
+  if (row.lengthSq() < 1e-12) {
+    row.set(Math.abs(twist.x) < 0.9 ? 1 : 0, Math.abs(twist.x) < 0.9 ? 0 : 1, 0);
+    row.addScaledVector(twist, -row.dot(twist));
+  }
+  row.normalize();
+  const spread = new THREE.Vector3().crossVectors(twist, row);
+  const bend = row.clone();
+  // 正の開きは指の並びに沿わせ、曲げだけを握り込む側にそろえる。
+  if (spread.dot(curlToward) > 0) bend.negate();
+  return { bend: bend.toArray(), twist: twist.toArray(), spread: spread.toArray() };
+}
+
+function setFingerFrames(joints, extraJoints) {
+  if (!extraJoints.length) return;
+  const positions = new Map([...joints, ...extraJoints].map(({ name, position }) => [name, new THREE.Vector3(...position)]));
+  for (const side of ['Left', 'Right']) {
+    const at = name => positions.get(side + name);
+    const hand = at('Hand');
+    const roots = ['Index1', 'Middle1', 'Ring1', 'Little1'].map(at).filter(Boolean);
+    const index = roots[0] ?? hand;
+    const row = roots.length > 1 ? roots.at(-1).clone().sub(index) : new THREE.Vector3(0, 0, -1);
+    const palm = at('Thumb3')?.clone().sub(index) ?? new THREE.Vector3(side === 'Left' ? -1 : 1, 0, 0);
+    const thumbCurl = index.clone().sub(at('Thumb1') ?? hand);
+    // 足指の骨は1節なので、足首からつま先への床面上の向きを使う。
+    const forward = at('Toes').clone().sub(at('Foot')).setY(0);
+    const toes = ['Toe1', 'Toe2', 'Toe3', 'Toe4', 'Toe5'].map(at).filter(Boolean);
+    const toeRow = toes.length > 1 ? toes.at(-1).clone().sub(toes[0]).setY(0) : new THREE.Vector3(side === 'Left' ? -1 : 1, 0, 0);
+    for (const joint of extraJoints.filter(({ name }) => name.startsWith(side))) {
+      const finger = joint.name.slice(side.length, -1);
+      if (finger === 'Toe') {
+        joint.frame = fingerFrame(forward.clone(), toeRow, new THREE.Vector3(0, -1, 0));
+      } else {
+        const segment = Number(joint.name.at(-1));
+        const start = Math.min(segment, 2);
+        const twist = at(finger + (start + 1)).clone().sub(at(finger + start));
+        joint.frame = fingerFrame(twist, row, finger === 'Thumb' ? thumbCurl : palm);
+      }
+    }
+  }
+}
+
+function remapWeights(mesh, indices, sourceNames) {
   const sourceIndices = mesh.geometry.getAttribute('skinIndex');
   const sourceWeights = mesh.geometry.getAttribute('skinWeight');
   const count = mesh.geometry.getAttribute('position').count;
@@ -32,7 +105,7 @@ function remapWeights(mesh, indices) {
   const targets = mesh.skeleton.bones.map(bone => {
     for (let parent = bone; parent; parent = parent.parent) {
       if (!parent.isBone) continue;
-      const name = MIXAMO_TO_MOJU.get(mixamoName(parent.name));
+      const name = sourceNames.get(mixamoName(parent.name));
       if (name) return indices.get(name);
     }
     // 対応する親がない最上位の補助骨は、体全体を動かす Root へ寄せる。
@@ -67,7 +140,7 @@ function remapWeights(mesh, indices) {
   };
 }
 
-/** Mixamo のバインド時の形を、回転なしの Moju 23関節へ付け替える。元の姿勢や資産は変更しない。 */
+/** Mixamo のバインド時の形を、回転なしの Moju 23関節と対応する指の骨へ付け替える。 */
 export function importRiggedBody(scene, { height = 1.7 } = {}) {
   if (!scene?.isObject3D) throw new Error('読み込んだ人形の scene を用意してください');
   if (!Number.isFinite(height) || height <= 0) throw new Error('身長は正の有限数にしてください');
@@ -94,6 +167,12 @@ export function importRiggedBody(scene, { height = 1.7 } = {}) {
 
   const joints = mannequinJoints();
   const indices = new Map(joints.map((joint, index) => [joint.name, index]));
+  const fingers = fingerDefinitions(sourceBones);
+  const sourceNames = new Map(MIXAMO_TO_MOJU);
+  for (const [index, { source, name }] of fingers.entries()) {
+    sourceNames.set(source, name);
+    indices.set(name, joints.length + HELPER_DEFS.length + index);
+  }
   const box = new THREE.Box3();
   const point = new THREE.Vector3();
   const templates = sourceMeshes.map(mesh => {
@@ -102,7 +181,7 @@ export function importRiggedBody(scene, { height = 1.7 } = {}) {
     const geometry = mesh.geometry.clone().applyMatrix4(mesh.bindMatrix);
     const position = geometry.getAttribute('position');
     for (let i = 0; i < position.count; i++) box.expandByPoint(point.fromBufferAttribute(position, i));
-    const { skinIndex, skinWeight } = remapWeights(mesh, indices);
+    const { skinIndex, skinWeight } = remapWeights(mesh, indices, sourceNames);
     geometry.setAttribute('skinIndex', skinIndex);
     geometry.setAttribute('skinWeight', skinWeight);
     return { name: mesh.name, geometry, material: copyMaterial(mesh.material) };
@@ -119,10 +198,14 @@ export function importRiggedBody(scene, { height = 1.7 } = {}) {
   for (const [source, target] of MIXAMO_TO_MOJU) {
     joints[indices.get(target)].position = restPosition(source).clone().applyMatrix4(normalization).toArray();
   }
+  const extraJoints = fingers.map(({ source, name, parent }) => ({
+    name, parent, position: restPosition(source).clone().applyMatrix4(normalization).toArray(),
+  }));
+  setFingerFrames(joints, extraJoints);
 
   function build() {
     const bodyJoints = copyJoints(joints);
-    const byName = new Map(bodyJoints.map(joint => [joint.name, joint]));
+    const byName = new Map([...bodyJoints, ...extraJoints].map(joint => [joint.name, joint]));
     const group = new THREE.Group();
     group.name = '取り込んだ人形';
     const bones = Object.create(null);
@@ -145,9 +228,20 @@ export function importRiggedBody(scene, { height = 1.7 } = {}) {
       bones[parentName].add(helper);
       helpers[name] = helper;
     }
+    const extraBones = Object.create(null);
+    for (const joint of extraJoints) {
+      const bone = new THREE.Bone();
+      bone.name = joint.name;
+      bone.position.fromArray(joint.position)
+        .sub(new THREE.Vector3().fromArray(byName.get(joint.parent).position));
+      const parent = bones[joint.parent] ?? extraBones[joint.parent];
+      parent.add(bone);
+      extraBones[joint.name] = bone;
+    }
     group.updateMatrixWorld(true);
     const skeleton = new THREE.Skeleton([
       ...bodyJoints.map(joint => bones[joint.name]), ...HELPER_DEFS.map(([name]) => helpers[name]),
+      ...extraJoints.map(joint => extraBones[joint.name]),
     ]);
     const meshes = templates.map(template => {
       const mesh = new THREE.SkinnedMesh(template.geometry.clone(), copyMaterial(template.material));
@@ -157,8 +251,8 @@ export function importRiggedBody(scene, { height = 1.7 } = {}) {
       return mesh;
     });
     group.updateMatrixWorld(true);
-    return { group, skeleton, meshes, bones, helpers, joints: bodyJoints };
+    return { group, skeleton, meshes, bones, helpers, joints: bodyJoints, extraBones, extraJoints: copyJoints(extraJoints) };
   }
 
-  return { joints: copyJoints(joints), build };
+  return { joints: copyJoints(joints), extraJoints: copyJoints(extraJoints), build };
 }

@@ -3,17 +3,17 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { MANNEQUIN_INFO, MANNEQUIN_PRESETS, normalizeParams, buildMannequinBody } from '../src/mannequin.mjs';
 import { importRiggedBody } from '../src/import_body.mjs';
-import { loadDefaultMotions, retargetClips } from '../src/motions.mjs';
+import { loadDefaultMotions } from '../src/motions.mjs';
 import { loadScriptedMotions, SCRIPT_LABELS, SCRIPT_GROUPS } from '../src/motion_scripts.mjs';
 import { loadQuaterniusSources, createQuaterniusRetargeter, QUATERNIUS_LABELS, QUATERNIUS_GROUPS } from '../src/motion_library.mjs';
 import { CLEARANCE_SETTINGS, KEEP_SHAPE_GROUPS, GROUND_SETTINGS, OFFSET_JOINTS, OFFSET_AXES,
   defaultTuning, normalizeTuning, retargetOptions } from '../src/motion_tuning.mjs';
 import { mannequinVolumes } from '../src/body_volumes.mjs';
 import { clearArms } from '../src/arm_clearance.mjs';
-import { updateHelpers, setPose } from '../src/skin.mjs';
+import { applyFingerPose, updateHelpers, setPose } from '../src/skin.mjs';
 import { exportGlb } from '../src/export_glb.mjs';
 import { writeSettingsFile, readSettingsFile } from '../src/settings_file.mjs';
-import { buildCustomClip } from '../src/custom_motion.mjs';
+import { retargetCustomClips } from '../src/custom_motion.mjs';
 import { createMobileMake } from './mobile_make.js';
 import { STANDARD_NAMES, MOBILE_IMPORTED_BODY, IMPORTED_HEIGHT_INFO, defaultState, normalizeState, serializeState,
   parseState, serializeBodySettings, applySettingsFile, motionGroups, exportNames, pageAddress } from './mobile_state.mjs';
@@ -181,7 +181,7 @@ export async function start() {
     camera.updateProjectionMatrix();
     if (framedSize !== `${width}/${height}`) {
       framedSize = `${width}/${height}`;
-      fitCamera();
+      if (!makeEditor?.isFocused()) fitCamera();
     }
     renderer.render(scene, camera);
   }
@@ -229,7 +229,7 @@ export async function start() {
       importedRig = importRiggedBody(source, { height: importedHeight });
       rigHeight = importedHeight;
     }
-    return importedRig.build();
+    return { ...importedRig.build(), rig: importedRig };
   }
   function disposeBody(body) {
     const materials = new Set();
@@ -281,10 +281,10 @@ export async function start() {
         const motion = target.custom.find(item => `u/${item.name}` === name);
         if (motion) {
           // 同じ素体の立ち姿を元に、既存の関節調整・接地処理へ渡す。
-          const sourceBody = buildMannequinBody(target.params);
+          const rig = target.body.rig;
+          const sourceBody = rig ? rig.build() : buildMannequinBody(target.params);
           try {
-            clip = retargetClips({ scene: sourceBody.group, clips: [buildCustomClip(motion, sourceBody.joints)] },
-              target.body.joints, target.options)[0];
+            [clip] = retargetCustomClips([motion], sourceBody, target.body.joints, target.options);
           } finally { disposeBody(sourceBody); }
         }
       } else if (name.startsWith('s/')) {
@@ -441,8 +441,6 @@ export async function start() {
     $('#preset').value = state.body ? IMPORTED_PRESET : state.preset;
     $('#mannequin-settings').hidden = $('#body-settings').hidden = Boolean(state.body);
     $('#imported-height-settings').hidden = !state.body;
-    $('#make-unavailable').hidden = !state.body;
-    $('#make-editor').hidden = Boolean(state.body);
     const importedSettings = $('#imported-height-settings');
     const bodySettings = $('#body-settings');
     importedSettings.replaceChildren();
@@ -584,7 +582,7 @@ export async function start() {
 
   const tabNames = ['body', 'motion', 'make', 'tuning', 'export'];
   function canEditPose() {
-    return $('main').dataset.tab === 'make' && !loadingBody && context?.bodyId === null && !state.body;
+    return $('main').dataset.tab === 'make' && !loadingBody && context?.bodyId === state.body;
   }
   function showTab(name) {
     $('main').dataset.tab = name;
@@ -716,8 +714,9 @@ export async function start() {
     updateExportCount();
   }
   makeEditor = createMobileMake({
-    panel: $('#make-editor'), viewer: $('#viewer'), camera,
+    panel: $('#make-editor'), viewer: $('#viewer'), camera, controls,
     getState: () => state, getBody: () => context?.body,
+    getRig: () => context?.body.rig ?? null,
     guard, preview: name => selectMotion(name),
     onChange(catalogChanged) {
       if (context) {
@@ -740,6 +739,9 @@ export async function start() {
           context.body.bones[name].position.copy(bone.position);
           context.body.bones[name].quaternion.copy(bone.quaternion);
         }
+        for (const [name, bone] of Object.entries(sourceBody.extraBones ?? {})) {
+          context.body.extraBones[name].quaternion.copy(bone.quaternion);
+        }
         updateHelpers(context.body); context.body.group.updateMatrixWorld(true);
         const selectedName = `u/${motion.name}`;
         const changed = state.selectedMotion !== selectedName;
@@ -749,6 +751,7 @@ export async function start() {
         if (changed) { renderOffsets(); remember(false); }
       } else if (context) {
         setPose(context.body.bones, {}, context.body.helpers);
+        applyFingerPose(context.body.extraBones, {}, context.body.extraJoints);
         const hips = context.body.joints.find(joint => joint.name === 'Hips').position;
         const root = context.body.joints.find(joint => joint.name === 'Root').position;
         context.body.bones.Hips.position.fromArray(hips).sub(new THREE.Vector3(...root));

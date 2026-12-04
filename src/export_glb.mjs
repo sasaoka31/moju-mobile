@@ -58,12 +58,18 @@ function validate(body, clips) {
     throw new Error('書き出す部品のメッシュがありません');
   }
   const skeleton = body.skeleton;
-  if (!skeleton || skeleton.bones.length !== 27
-      || skeleton.boneInverses.length !== 27
-      || JOINT_NAMES.some(name => !skeleton.bones.includes(body.bones[name]))
+  const baseBoneCount = JOINT_NAMES.length + HELPER_DEFS.length;
+  const extraBones = Object.entries(body.extraBones ?? {});
+  const boneCount = baseBoneCount + extraBones.length;
+  const baseBones = skeleton?.bones.slice(0, baseBoneCount);
+  if (!skeleton || skeleton.bones.length !== boneCount
+      || skeleton.boneInverses.length !== boneCount
+      || JOINT_NAMES.some(name => !baseBones.includes(body.bones[name]))
       || HELPER_DEFS.some(([name]) => !body.helpers?.[name]?.isBone
-        || !skeleton.bones.includes(body.helpers[name]))) {
-    throw new Error('23本の関節と4本の中間関節を含む骨格を用意してください（deep: true）');
+        || !baseBones.includes(body.helpers[name]))
+      || extraBones.some(([name, bone]) => !bone?.isBone || bone.name !== name
+        || !skeleton.bones.includes(bone, baseBoneCount))) {
+    throw new Error('23本の関節と4本の中間関節、指がある場合は指の骨も含む骨格を用意してください（deep: true）');
   }
   if (body.meshes.some(mesh => mesh.skeleton !== skeleton
       || !mesh.geometry.getAttribute('skinIndex') || !mesh.geometry.getAttribute('skinWeight'))) {

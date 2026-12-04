@@ -276,8 +276,7 @@ export function buildSkinnedBody(shape, patterns, joints, options = SKIN_DEFAULT
   return { group, skeleton, meshes, bones, helpers };
 }
 
-/** helpers を渡すと、最後に updateHelpers も呼んで中間の関節を合わせる。 */
-export function setPose(bones, pose, helpers) {
+function validatePose(bones, pose) {
   if (!pose || typeof pose !== 'object' || Array.isArray(pose)) throw new Error('ポーズは関節名と角度の組にしてください');
   for (const [name, angles] of Object.entries(pose)) {
     if (!Object.hasOwn(bones, name)) throw new Error(`ポーズの関節が見つかりません: ${name}`);
@@ -285,11 +284,39 @@ export function setPose(bones, pose, helpers) {
       throw new Error(`${name}の回転は度で表した有限の数3つにしてください`);
     }
   }
+}
+
+/** helpers を渡すと、最後に updateHelpers も呼んで中間の関節を合わせる。 */
+export function setPose(bones, pose, helpers) {
+  validatePose(bones, pose);
   for (const [name, bone] of Object.entries(bones)) {
     const angles = Object.hasOwn(pose, name) ? pose[name] : [0, 0, 0];
     bone.rotation.set(...angles.map(THREE.MathUtils.degToRad), 'XYZ');
   }
   if (helpers) updateHelpers({ bones, helpers });
+}
+
+export function applyFingerPose(extraBones, fingerPose, extraJoints = []) {
+  if (!extraBones) return;
+  validatePose(extraBones, fingerPose);
+  const frames = new Map(extraJoints.map(({ name, frame }) => [name, frame]));
+  const axis = new THREE.Vector3(), turn = new THREE.Quaternion(), euler = new THREE.Euler();
+  for (const [name, { quaternion }] of Object.entries(extraBones)) {
+    const angles = fingerPose[name];
+    if (!angles) {
+      quaternion.identity();
+      continue;
+    }
+    const [bend, twist, spread] = angles.map(THREE.MathUtils.degToRad);
+    const frame = frames.get(name);
+    if (frame) {
+      quaternion.setFromAxisAngle(axis.fromArray(frame.bend), bend)
+        .multiply(turn.setFromAxisAngle(axis.fromArray(frame.twist), twist))
+        .multiply(turn.setFromAxisAngle(axis.fromArray(frame.spread), spread));
+    } else {
+      quaternion.setFromEuler(euler.set(bend, twist, spread, 'XYZ'));
+    }
+  }
 }
 
 /** GPUを使わず、現在の骨の姿勢と外側の group の変換を反映する。 */
