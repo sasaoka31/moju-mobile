@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { MANNEQUIN_INFO, MANNEQUIN_PRESETS, normalizeParams, buildMannequinBody } from '../src/mannequin.mjs';
+import { importRiggedBody } from '../src/import_body.mjs';
 import { loadDefaultMotions, retargetClips } from '../src/motions.mjs';
 import { loadScriptedMotions, SCRIPT_LABELS, SCRIPT_GROUPS } from '../src/motion_scripts.mjs';
 import { loadQuaterniusSources, createQuaterniusRetargeter, QUATERNIUS_LABELS, QUATERNIUS_GROUPS } from '../src/motion_library.mjs';
@@ -13,10 +15,12 @@ import { exportGlb } from '../src/export_glb.mjs';
 import { writeSettingsFile, readSettingsFile } from '../src/settings_file.mjs';
 import { buildCustomClip } from '../src/custom_motion.mjs';
 import { createMobileMake } from './mobile_make.js';
-import { STANDARD_NAMES, defaultState, normalizeState, serializeState, parseState, applySettingsFile, motionGroups, exportNames, pageAddress } from './mobile_state.mjs';
+import { STANDARD_NAMES, MOBILE_IMPORTED_BODY, IMPORTED_HEIGHT_INFO, defaultState, normalizeState, serializeState,
+  parseState, serializeBodySettings, applySettingsFile, motionGroups, exportNames, pageAddress } from './mobile_state.mjs';
 
 const STORAGE_KEY = 'moju.mobile.v1';
 const SPEEDS = [0.25, 0.5, 1, 2];
+const IMPORTED_PRESET = `imported:${MOBILE_IMPORTED_BODY.id}`;
 const $ = selector => document.querySelector(selector);
 const element = (tag, text, className) => {
   const node = document.createElement(tag);
@@ -67,6 +71,9 @@ export async function start() {
   let state;
   try { state = parseState(localStorage.getItem(STORAGE_KEY)); }
   catch { state = defaultState(); }
+  if (new URLSearchParams(window.location.search).get('body') === MOBILE_IMPORTED_BODY.id) {
+    state.body = MOBILE_IMPORTED_BODY.id;
+  }
   let catalog, allRows, allNames;
   const labels = new Map();
   function refreshCatalog() {
@@ -184,6 +191,7 @@ export async function start() {
 
   let context, mixer, activeClip, makeEditor;
   let playing = true, time = 0, selectionRequest = 0, editingMotion = null;
+  let bodyRequest = 0, loadingBody = false, importedScene, importedRig, rigHeight;
   let quaterniusPromise = null, quaterniusRetargeter = null, quaterniusDetails, quaterniusContent;
   let quaterniusRowsShown = false;
   const rowButtons = new Map();
@@ -208,8 +216,20 @@ export async function start() {
   function makeContext(body, snapshot) {
     const params = normalizeParams(snapshot.params, snapshot.preset);
     const options = retargetOptions(snapshot.tuning);
-    return { body, params, options, custom: structuredClone(snapshot.custom),
+    return { body, bodyId: snapshot.body, params, options, custom: structuredClone(snapshot.custom),
       standard: null, scripts: null, volumes: null, clips: new Map() };
+  }
+  async function buildBody({ body, preset, params, colors, importedHeight }) {
+    if (!body) return buildMannequinBody(normalizeParams(params, preset), { colors });
+    const url = new URL('../assets/bodies/imported/mannequin75.glb', import.meta.url);
+    importedScene ??= new GLTFLoader().loadAsync(url.href).then(gltf => gltf.scene)
+      .catch(error => { importedScene = null; throw error; });
+    const source = await importedScene;
+    if (rigHeight !== importedHeight) {
+      importedRig = importRiggedBody(source, { height: importedHeight });
+      rigHeight = importedHeight;
+    }
+    return importedRig.build();
   }
   function disposeBody(body) {
     const materials = new Set();
@@ -276,6 +296,7 @@ export async function start() {
         clip = (await target.standard).find(item => item.name === name);
       }
       if (!clip) throw new Error(`動き「${labels.get(name) ?? name}」を見つけられませんでした`);
+      if (target.bodyId) return clip;
       target.volumes ??= mannequinVolumes(target.params, target.body.joints);
       return clearArms(clip, target.body.joints, target.volumes, target.options.clearance);
     })();
@@ -307,9 +328,10 @@ export async function start() {
     state.selectedMotion = name;
     if (restart) playing = true;
     remember(false);
-    clearError();
     renderOffsets();
     for (const [rowName, button] of rowButtons) button.setAttribute('aria-pressed', String(rowName === name));
+    if (loadingBody || !target) return;
+    clearError();
     $('#current-motion').textContent = `${labels.get(name)} を準備中…`;
     $('#play').disabled = true;
     $('#timeline').disabled = true;
@@ -339,8 +361,26 @@ export async function start() {
     $('#current-motion').textContent = labels.get(name);
     status('');
   }
-  async function rebuildBody() {
-    const nextBody = buildMannequinBody(normalizeParams(state.params, state.preset), { colors: state.colors });
+  async function rebuildBody({ clearHistory = false } = {}) {
+    const request = ++bodyRequest;
+    ++selectionRequest;
+    loadingBody = true;
+    clearError();
+    makeEditor.setActive(false);
+    editingMotion = null;
+    $('#play').disabled = true;
+    $('#timeline').disabled = true;
+    status(state.body ? 'デッサン人形を読み込んでいます…' : '');
+    let nextBody;
+    try { nextBody = await buildBody(state); }
+    catch (error) {
+      if (request !== bodyRequest) return;
+      loadingBody = false;
+      status('');
+      throw error;
+    }
+    if (request !== bodyRequest) { disposeBody(nextBody); return; }
+    loadingBody = false;
     const previous = context?.body;
     if (mixer) { mixer.stopAllAction(); mixer.uncacheRoot(previous.group); mixer = null; }
     activeClip = null;
@@ -350,10 +390,13 @@ export async function start() {
     if (previous) { scene.remove(previous.group); disposeBody(previous); }
     resize();
     fitCamera(true);
-    if ($('#tab-make').getAttribute('aria-selected') === 'true') makeEditor.refresh();
+    if (clearHistory) makeEditor.refresh({ clearHistory });
+    if (canEditPose()) makeEditor.setActive(true);
     else await selectMotion(state.selectedMotion);
+    return request === bodyRequest;
   }
   async function rebuildMotion() {
+    if (loadingBody || !context || context.bodyId !== state.body) return;
     context = makeContext(context.body, state);
     await selectMotion(state.selectedMotion, false);
   }
@@ -395,11 +438,23 @@ export async function start() {
     refresh();
   }
   function renderBodySettings() {
-    $('#preset').value = state.preset;
-    $('#body-settings').replaceChildren();
+    $('#preset').value = state.body ? IMPORTED_PRESET : state.preset;
+    $('#mannequin-settings').hidden = $('#body-settings').hidden = Boolean(state.body);
+    $('#imported-height-settings').hidden = !state.body;
+    $('#make-unavailable').hidden = !state.body;
+    $('#make-editor').hidden = Boolean(state.body);
+    const importedSettings = $('#imported-height-settings');
+    const bodySettings = $('#body-settings');
+    importedSettings.replaceChildren();
+    bodySettings.replaceChildren();
+    if (state.body) {
+      slider(importedSettings, IMPORTED_HEIGHT_INFO, () => state.importedHeight,
+        value => { state.importedHeight = value; }, () => MOBILE_IMPORTED_BODY.height, rebuildBody);
+      return;
+    }
     const groups = new Map();
     for (const [key, info] of Object.entries(MANNEQUIN_INFO)) {
-      if (!groups.has(info.group)) groups.set(info.group, accordion(info.group, $('#body-settings')).content);
+      if (!groups.has(info.group)) groups.set(info.group, accordion(info.group, bodySettings).content);
       slider(groups.get(info.group), info, () => state.params[key], value => { state.params[key] = value; },
         () => MANNEQUIN_PRESETS[state.preset][key], rebuildBody);
     }
@@ -412,6 +467,7 @@ export async function start() {
       ['keepShape', '素体の形を保つ', KEEP_SHAPE_GROUPS.map(info => ({ ...info, min: 0, max: 1, step: 0.05 }))],
       ['ground', '床への接地', GROUND_SETTINGS],
     ]) {
+      if (group === 'clearance' && state.body) continue;
       const { content } = accordion(label, $('#tuning-settings'));
       for (const info of items) slider(content, info, () => state.tuning[group][info.key],
         value => { state.tuning[group][info.key] = value; }, () => defaults[group][info.key], rebuildMotion);
@@ -527,6 +583,9 @@ export async function start() {
   $('#motion-search').addEventListener('input', filterMotions);
 
   const tabNames = ['body', 'motion', 'make', 'tuning', 'export'];
+  function canEditPose() {
+    return $('main').dataset.tab === 'make' && !loadingBody && context?.bodyId === null && !state.body;
+  }
   function showTab(name) {
     $('main').dataset.tab = name;
     for (const tab of tabNames) {
@@ -534,7 +593,7 @@ export async function start() {
       $(`#tab-${tab}`).setAttribute('aria-selected', String(tab === name));
       $(`#tab-${tab}`).tabIndex = tab === name ? 0 : -1;
     }
-    makeEditor?.setActive(name === 'make');
+    makeEditor?.setActive(canEditPose());
     if (name !== 'make' && editingMotion) guard(() => selectMotion(state.selectedMotion, false));
     $('#panels').scrollTop = 0;
   }
@@ -549,9 +608,13 @@ export async function start() {
     });
   });
   $('#preset').addEventListener('change', () => {
-    state.preset = $('#preset').value;
-    state.params = normalizeParams({}, state.preset);
-    renderBodySettings(); remember(); guard(rebuildBody);
+    const choice = $('#preset').value;
+    state.body = choice === IMPORTED_PRESET ? MOBILE_IMPORTED_BODY.id : null;
+    if (!state.body && state.preset !== choice) {
+      state.preset = choice;
+      state.params = normalizeParams({}, state.preset);
+    }
+    renderBodySettings(); renderTuning(); remember(); guard(rebuildBody);
   });
   $('#reset-body').addEventListener('click', () => {
     state.params = normalizeParams({}, state.preset);
@@ -593,7 +656,8 @@ export async function start() {
   }
   $('#save-settings').addEventListener('click', () => guard(() => {
     clearError();
-    download(new Blob([writeSettingsFile(state)], { type: 'application/json' }), `${state.name}.mojumannequin`);
+    const text = serializeBodySettings(writeSettingsFile(state), state);
+    download(new Blob([text], { type: 'application/json' }), `${state.name}.mojumannequin`);
     status('設定ファイルのダウンロードを開始しました。');
   }));
   $('#load-settings').addEventListener('click', () => $('#settings-file').click());
@@ -602,15 +666,14 @@ export async function start() {
     if (!file) return;
     clearError();
     try {
-      const settings = readSettingsFile(await file.text());
-      Object.assign(state, cleanState(applySettingsFile(state, settings)));
+      const text = await file.text();
+      const settings = readSettingsFile(text);
+      Object.assign(state, cleanState(applySettingsFile(state, settings, JSON.parse(text))));
       refreshCatalog(); renderMotions();
-      makeEditor.refresh({ clearHistory: true });
       renderBodySettings(); renderTuning();
       for (const [name, check] of rowChecks) check.checked = state.included.includes(name);
       refreshFields(); remember();
-      await rebuildBody();
-      status('設定ファイルを読み込みました。');
+      if (await rebuildBody({ clearHistory: true })) status('設定ファイルを読み込みました。');
     } catch (cause) { throw new Error('設定を読み込めませんでした。Moju の .mojumannequin または .json を選んでください', { cause }); }
     finally { $('#settings-file').value = ''; }
   }));
@@ -623,9 +686,9 @@ export async function start() {
     const fingerprint = serializeState(snapshot);
     let exportBody;
     try {
-      status('ゲーム用の素体を準備しています…');
+      status(snapshot.body ? 'デッサン人形を読み込んでいます…' : 'ゲーム用の素体を準備しています…');
       await pauseForPaint();
-      exportBody = buildMannequinBody(snapshot.params, { colors: snapshot.colors });
+      exportBody = await buildBody(snapshot);
       const target = makeContext(exportBody, snapshot);
       const clips = [];
       for (const name of names) {
@@ -653,7 +716,7 @@ export async function start() {
     updateExportCount();
   }
   makeEditor = createMobileMake({
-    panel: $('#panel-make'), viewer: $('#viewer'), camera,
+    panel: $('#make-editor'), viewer: $('#viewer'), camera,
     getState: () => state, getBody: () => context?.body,
     guard, preview: name => selectMotion(name),
     onChange(catalogChanged) {
@@ -665,6 +728,7 @@ export async function start() {
       renderOffsets(); remember();
     },
     onPose(sourceBody, motion, poseTime = 0) {
+      if (!canEditPose()) return;
       ++selectionRequest;
       playing = false;
       if (mixer) { mixer.stopAllAction(); mixer.uncacheRoot(context.body.group); mixer = null; }

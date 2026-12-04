@@ -1,6 +1,7 @@
 import { normalizeTuning } from './motion_tuning.mjs';
 import { normalizeCustomMotion } from './custom_motion.mjs';
 import { MANNEQUIN_COLOR_PARTS } from './mannequin.mjs';
+import { normalizePartsTuning } from './parts_view.mjs';
 
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const formatError = () => new Error('体型の形式またはバージョンが対応していません');
@@ -29,7 +30,7 @@ export function readSettingsFile(text) {
   }, data);
 }
 
-export function writeSettingsFile({ preset, params, colors, tuning, included, custom, face, headgear, facegear, outline, surface }) {
+export function writeSettingsFile({ preset, params, colors, tuning, partsTuning, included, custom, face, headgear, facegear, outline, surface }) {
   const data = { version: 1, preset, params, colors };
   if (face !== undefined) data.face = face;
   if (headgear !== undefined) data.headgear = headgear;
@@ -37,6 +38,7 @@ export function writeSettingsFile({ preset, params, colors, tuning, included, cu
   if (outline !== undefined) data.outline = outline;
   if (surface !== undefined) data.surface = surface;
   if (tuning !== undefined) data.tuning = tuning;
+  if (partsTuning !== undefined) data.partsTuning = partsTuning;
   if (included !== undefined) data.included = included;
   if (custom !== undefined) data.custom = custom;
   const clean = readSettingsFile(JSON.stringify(data));
@@ -47,6 +49,7 @@ export function writeSettingsFile({ preset, params, colors, tuning, included, cu
     ...(outline !== undefined ? { outline: clean.outline } : {}),
     ...(surface !== undefined ? { surface: clean.surface } : {}),
     ...(tuning !== undefined ? { tuning: clean.tuning } : {}),
+    ...(partsTuning !== undefined ? { partsTuning: clean.partsTuning } : {}),
     ...(included !== undefined ? { included: clean.included } : {}),
     ...(custom !== undefined ? { custom: clean.custom } : {}) }, null, 2);
 }
@@ -57,6 +60,10 @@ function normalizeCustomList(value) {
 }
 
 function withCustom(settings, data) {
+  Object.defineProperty(settings, 'partsTuning', {
+    value: normalizePartsTuning(data.partsTuning),
+    enumerable: Object.hasOwn(data, 'partsTuning'), writable: true, configurable: true,
+  });
   const surfacePresent = Object.hasOwn(data, 'surface');
   Object.defineProperty(settings, 'surface', {
     value: surfacePresent ? Object.fromEntries(Object.entries(record(data.surface) ? data.surface : {})

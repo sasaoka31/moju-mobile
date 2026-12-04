@@ -2,8 +2,11 @@
 import { normalizeColors, normalizeParams } from '../src/mannequin.mjs';
 import { normalizeTuning } from '../src/motion_tuning.mjs';
 import { normalizeCustomMotion } from '../src/custom_motion.mjs';
+import { IMPORTED_BODIES } from '../src/import_body.mjs';
 
 export const STANDARD_NAMES = Object.freeze(['Idle', 'Walk', 'Run', 'Jump', 'Melee', 'Aim', 'Hurt']);
+export const MOBILE_IMPORTED_BODY = IMPORTED_BODIES.find(({ id }) => id === 'mannequin75');
+export const IMPORTED_HEIGHT_INFO = { label: '身長', description: '単位は m です。', min: 0.5, max: 2.5, step: 0.01 };
 const STANDARD_LABELS = { Idle: '立つ', Walk: '歩く', Run: '走る', Jump: '跳ぶ', Melee: 'なぐる', Aim: '構える', Hurt: 'やられる' };
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const number = (value, initial, min, max) => typeof value === 'number' && Number.isFinite(value)
@@ -27,6 +30,8 @@ export function defaultState() {
 export function normalizeState(value) {
   const input = record(value) ? value : {};
   const preset = input.preset === 'female' ? 'female' : 'male';
+  const body = input.body === MOBILE_IMPORTED_BODY.id ? input.body : null;
+  const importedHeight = number(input.importedHeight, MOBILE_IMPORTED_BODY.height, IMPORTED_HEIGHT_INFO.min, IMPORTED_HEIGHT_INFO.max);
   const params = normalizeParams(record(input.params) ? input.params : {}, preset);
   const colors = normalizeColors(input.colors);
   const sourceTuning = record(input.tuning) ? input.tuning : {};
@@ -40,7 +45,7 @@ export function normalizeState(value) {
     ? [...new Set(input.included.filter(motionName))] : [...STANDARD_NAMES];
   const name = typeof input.name === 'string'
     ? input.name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '').trim().slice(0, 64) || 'moju' : 'moju';
-  return { version: 1, preset, params, colors, tuning, included, custom: customList(input.custom),
+  return { version: 1, preset, body, importedHeight, params, colors, tuning, included, custom: customList(input.custom),
     ...(Object.hasOwn(input, 'facegear') ? { facegear: Object.fromEntries(Object.entries(record(input.facegear) ? input.facegear : {})
       .filter(([key, value]) => key === 'id' ? value === null || typeof value === 'string'
         : typeof value === 'number' && Number.isFinite(value))) } : {}),
@@ -59,9 +64,15 @@ export function parseState(text) {
   catch { return defaultState(); }
 }
 
+export function serializeBodySettings(text, { body, importedHeight }) {
+  if (body !== MOBILE_IMPORTED_BODY.id) return text;
+  return JSON.stringify({ ...JSON.parse(text), body, importedHeight }, null, 2);
+}
+
 /** ファイルに含まれない調整とチェックは現在の状態から引き継ぐ。 */
-export function applySettingsFile(state, settings) {
+export function applySettingsFile(state, settings, { body, importedHeight } = settings) {
   return normalizeState({ ...state, preset: settings.preset, params: settings.params,
+    body, importedHeight,
     ...(settings.facegear != null ? { facegear: settings.facegear } : {}),
     ...(settings.surface != null ? { surface: settings.surface } : {}),
     colors: { ...state.colors, ...settings.colors },

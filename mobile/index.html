@@ -40,10 +40,17 @@
       <section id="panel-body" role="tabpanel" aria-labelledby="tab-body">
         <h2>素体</h2>
         <label for="preset">素体の種類</label>
-        <select id="preset"><option value="male">男型</option><option value="female">女型</option></select>
-        <p>体の長さや幅を変えると、関節の位置も変わります。この素体の関節は数字で決まります。</p>
-        <button id="reset-body" type="button">全部を初期値に戻す</button>
-        <div id="body-settings"></div>
+        <select id="preset">
+          <option value="male">男型</option>
+          <option value="female">女型</option>
+          <option value="imported:mannequin75">デッサン人形(7.5頭身)</option>
+        </select>
+        <div id="mannequin-settings">
+          <p>体の長さや幅を変えると、関節の位置も変わります。この素体の関節は数字で決まります。</p>
+          <button id="reset-body" type="button">全部を初期値に戻す</button>
+          <div id="body-settings"></div>
+        </div>
+        <div id="imported-height-settings" hidden></div>
       </section>
       <section id="panel-motion" role="tabpanel" aria-labelledby="tab-motion" hidden>
         <h2 class="visually-hidden">動き</h2>
@@ -53,7 +60,10 @@
         <p id="motion-empty" role="status" hidden>当てはまる動きがありません。</p>
         <div id="motion-list"></div>
       </section>
-      <section id="panel-make" role="tabpanel" aria-labelledby="tab-make" hidden></section>
+      <section id="panel-make" role="tabpanel" aria-labelledby="tab-make" hidden>
+        <p id="make-unavailable" hidden>この体ではまだ使えません</p>
+        <div id="make-editor"></div>
+      </section>
       <section id="panel-tuning" role="tabpanel" aria-labelledby="tab-tuning" hidden>
         <h2>調整</h2><p>つまみを離すと、いまの動きを作り直して反映します。</p>
         <div id="tuning-settings"></div>
