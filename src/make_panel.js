@@ -60,7 +60,7 @@ export function createChestBendControls(getRig, onChange) {
 /** 操作と表示だけを担当し、姿勢・可動範囲・補間は共通の計算部品に任せる。 */
 export function createMakePanel({
   panel, viewer, camera, controls, getState, getBody, getRig = () => null,
-  onPose, onChange, onChestBend = () => {}, preview, guard,
+  onPose, onChange, onChestBend = () => {}, preview, guard, prepareMotion = motion => motion,
 }) {
   panel.classList.add('make-panel');
   const hasOverlay = !!viewer && !!camera;
@@ -129,6 +129,7 @@ export function createMakePanel({
   }
   function replaceMotion(next) {
     const state = getState();
+    next = prepareMotion(next);
     state.custom = state.custom.map(item => item.name === selectedName ? next : item);
     keyIndex = Math.min(keyIndex, next.keys.length - 1);
   }
@@ -717,6 +718,13 @@ export function createMakePanel({
     showPose(); render(); updateOverlay();
   }
   return {
+    selectMotion(name) {
+      finishGesture();
+      if (selectedName !== name) keyIndex = 0;
+      selectedName = name;
+      formMode = null;
+      showPose(); render(); updateOverlay();
+    },
     setActive(value) {
       finishGesture(); active = value;
       if (active) refresh();
