@@ -3,6 +3,7 @@ import { HELPER_DEFS, mannequinJoints } from './mannequin.mjs';
 import { MANNEQUIN75_JOINT_NUMBERS } from './joint_limits.mjs';
 
 export const DEFAULT_CHEST_BEND = Object.freeze({ enabled: true, softness: 0.5 });
+const TORSO_PARTS = ['pelvis', 'abdomen', 'chest'];
 
 export const IMPORTED_BODIES = [
   { id: 'collector', name: '借金取り(呪祓)', file: '../assets/bodies/imported/collector.glb', height: 1.78 },
@@ -203,17 +204,17 @@ export function importRiggedBody(scene, { height = 1.7, id } = {}) {
     joints[indices.get(target)].position = restPosition(source).clone().applyMatrix4(normalization).toArray();
   }
   const chestBend = mannequin75 ? { ...DEFAULT_CHEST_BEND } : null;
-  let chestJoin, chestHeight;
+  let torsoBounds;
   if (mannequin75) {
-    for (const name of ['abdomen', 'pelvis', 'chest']) {
+    torsoBounds = Object.fromEntries(TORSO_PARTS.map(name => {
       const template = templates.find(part => part.name === name);
       if (!template) throw new Error(`デッサン人形の部品が見つかりません: ${name}`);
       template.geometry.computeBoundingBox();
-    }
-    const bounds = name => templates.find(part => part.name === name).geometry.boundingBox;
+      return [name, template.geometry.boundingBox];
+    }));
     const spine = joints[indices.get('Spine')];
     // 腰とおなかが重なる区間の中央を、新しい回転軸にする。
-    spine.position[1] = (bounds('abdomen').min.y + bounds('pelvis').max.y) / 2;
+    spine.position[1] = (torsoBounds.abdomen.min.y + torsoBounds.pelvis.max.y) / 2;
     spine.label = '腰';
     joints[indices.get('Hips')].label = '腰の土台';
     joints[indices.get('Chest')].label = '背骨';
@@ -226,8 +227,6 @@ export function importRiggedBody(scene, { height = 1.7, id } = {}) {
       joints[indices.get(`${side}UpperLeg`)].displayParent = spine.name;
     }
     for (const name of ['Hips', 'UpperChest']) joints[indices.get(name)].rotationLocked = true;
-    chestJoin = bounds('abdomen').max.y;
-    chestHeight = bounds('chest').max.y - chestJoin;
   }
   const extraJoints = fingers.map(({ source, name, parent }) => ({
     name, parent, position: restPosition(source).clone().applyMatrix4(normalization).toArray(),
@@ -340,31 +339,44 @@ export function importRiggedBody(scene, { height = 1.7, id } = {}) {
     });
     let syncChestBend;
     if (chestBend) {
-      const chest = meshes.find(mesh => mesh.name === 'chest');
-      const positions = chest.geometry.getAttribute('position');
-      const skinIndex = chest.geometry.getAttribute('skinIndex');
-      const skinWeight = chest.geometry.getAttribute('skinWeight');
-      const waistIndex = indices.get('Spine'), chestIndex = indices.get('Chest');
-      const rigidIndices = skinIndex.array.slice();
-      const rigidWeights = skinWeight.array.slice();
+      const torso = meshes.filter(mesh => TORSO_PARTS.includes(mesh.name)).map(({ geometry }) => {
+        const { position, skinIndex, skinWeight } = geometry.attributes;
+        return { position, skinIndex, skinWeight,
+          rigidIndices: skinIndex.array.slice(), rigidWeights: skinWeight.array.slice() };
+      });
+      const { pelvis, abdomen, chest } = torsoBounds;
+      const hipsIndex = indices.get('Hips'), waistIndex = indices.get('Spine'), chestIndex = indices.get('Chest');
+      const waistJoin = byName.get('Spine').position[1];
+      const chestJoin = (chest.min.y + abdomen.max.y) / 2;
+      const abdomenMiddle = (waistJoin + chestJoin) / 2;
       let previousStrength;
       syncChestBend = () => {
         const strength = chestBend.enabled ? chestBend.softness : -1;
         if (strength === previousStrength) return;
         previousStrength = strength;
-        if (chestBend.enabled) {
-          const transition = chestHeight * (0.2 + 0.7 * strength);
-          for (let vertex = 0; vertex < positions.count; vertex++) {
-            const chestWeight = THREE.MathUtils.smoothstep(positions.getY(vertex), chestJoin, chestJoin + transition);
-            skinIndex.setXYZW(vertex, chestIndex, waistIndex, 0, 0);
-            skinWeight.setXYZW(vertex, chestWeight, 1 - chestWeight, 0, 0);
+        // 脚に近い骨盤の下端は固定し、腹部の中央で腰と背骨の移行区間を分ける。
+        const abdomenFraction = 0.7 + 0.3 * strength;
+        const waistStart = THREE.MathUtils.lerp(waistJoin, pelvis.min.y, 0.2 + 0.15 * strength);
+        const waistEnd = THREE.MathUtils.lerp(waistJoin, abdomenMiddle, abdomenFraction);
+        const chestStart = THREE.MathUtils.lerp(chestJoin, abdomenMiddle, abdomenFraction);
+        const chestEnd = THREE.MathUtils.lerp(chestJoin, chest.max.y, 0.2 + 0.7 * strength);
+        for (const { position, skinIndex, skinWeight, rigidIndices, rigidWeights } of torso) {
+          if (chestBend.enabled) {
+            // 部品をまたいで同じ高さに同じ重みを使い、重なる面を一緒に曲げる。
+            for (let vertex = 0; vertex < position.count; vertex++) {
+              const y = position.getY(vertex);
+              const aboveHips = THREE.MathUtils.smoothstep(y, waistStart, waistEnd);
+              const chestWeight = THREE.MathUtils.smoothstep(y, chestStart, chestEnd);
+              skinIndex.setXYZW(vertex, hipsIndex, waistIndex, chestIndex, 0);
+              skinWeight.setXYZW(vertex, 1 - aboveHips, aboveHips - chestWeight, chestWeight, 0);
+            }
+          } else {
+            skinIndex.array.set(rigidIndices);
+            skinWeight.array.set(rigidWeights);
           }
-        } else {
-          skinIndex.array.set(rigidIndices);
-          skinWeight.array.set(rigidWeights);
+          skinIndex.needsUpdate = true;
+          skinWeight.needsUpdate = true;
         }
-        skinIndex.needsUpdate = true;
-        skinWeight.needsUpdate = true;
       };
       syncChestBend();
     }
