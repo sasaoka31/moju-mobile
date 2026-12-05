@@ -219,7 +219,9 @@ export function importRiggedBody(scene, { height = 1.7, id } = {}) {
     joints[indices.get('Chest')].label = '背骨';
     joints[indices.get('Neck')].parent = 'Chest';
     for (const side of ['Right', 'Left']) {
-      joints[indices.get(`${side}Shoulder`)].parent = 'Neck';
+      const clavicle = joints[indices.get(`${side}Shoulder`)];
+      clavicle.parent = 'Chest';
+      clavicle.displayParent = 'Neck';
       // 表示の線を腰へ引く。スキンとIKでは脚を固定側の Hips に付ける。
       joints[indices.get(`${side}UpperLeg`)].displayParent = spine.name;
     }
