@@ -34,7 +34,8 @@ const copyState = state => ({
 const isFinger = name => /^(Left|Right)/.test(name) && !Object.hasOwn(DEFAULT_LIMITS, name) && !!limitsFor(name);
 function checkJoint(session, joint, includeFingers = false) {
   const bone = session.body.bones[joint] ?? (includeFingers ? session.body.extraBones?.[joint] : null);
-  if (joint === 'Root' || !bone) throw new Error(`動かせない関節です: ${joint}`);
+  if (joint === 'Root' || !bone || (session.body.poseJoints && !isFinger(joint)
+      && !session.body.poseJoints.some(item => item.name === joint))) throw new Error(`動かせない関節です: ${joint}`);
   return bone;
 }
 
@@ -63,6 +64,7 @@ export function createPoseSession(paramsOrRig) {
       setPose(body.bones, pose, body.helpers);
       applyFingerPose(body.extraBones, fingers, body.extraJoints ?? rig?.extraJoints);
       body.bones.Hips.position.copy(restHips).add(new Vector3(...hips));
+      body.syncChestBend?.();
       body.group.updateMatrixWorld(true);
     },
     dispose() {
@@ -131,7 +133,8 @@ function pullJoint(session, state, joint, target, chain) {
   const bones = session.body.bones;
   let folding = false;
   for (let step = 1; step < chain; step++) {
-    const middle = upperJoint(joint, step), base = upperJoint(joint, step + 1);
+    const middle = upperJoint(joint, step, session.body.poseJoints);
+    const base = upperJoint(joint, step + 1, session.body.poseJoints);
     if (!middle || !base || !/(LowerArm|LowerLeg)$/.test(middle)) continue;
     const angles = state.pose[middle] ?? [0, 0, 0];
     const pivot = new Vector3().setFromMatrixPosition(bones[base].matrixWorld);
@@ -196,20 +199,21 @@ function positionWalk(session, state, { joint, axis, chain = 1, pinFeet = true }
   const origin = jointPosition(session, state, joint);
   const threshold = contactDepth(session, state) + 0.001;
   const count = Math.max(1, Math.min(4, Math.floor(chain) || 1));
-  const feet = joint === 'Hips' && pinFeet ? pinnedFeet(session, state) : null;
+  const movesBody = joint === (session.body.poseJoints ? 'Spine' : 'Hips');
+  const feet = movesBody && pinFeet ? pinnedFeet(session, state) : null;
   const counts = [];
-  if (chain === 'auto' && joint !== 'Hips') {
+  if (chain === 'auto' && !movesBody) {
     // solvePoseIK と同じ実際の親経路を数え、Hips 以降の重複候補を省く。
     for (let bone = session.body.bones[joint].parent; bone && counts.length < 6; bone = bone.parent) {
       if (bone.name === 'Hips' || bone.name === 'Root' || session.body.bones[bone.name] !== bone) break;
-      counts.push(counts.length + 1);
+      if (!bone.userData.rotationLocked) counts.push(counts.length + 1);
     }
   }
   const outside = joint.startsWith('Right') ? -1 : 1;
   const detours = [[2, 1], [0, outside], [1, 1], [2, -1], [0, -outside], [1, -1]]
     .filter(([offsetAxis]) => offsetAxis !== index);
   return { state, joint, index, origin, threshold, count, counts: chain === 'auto' ? counts : null,
-    detours, feet, limit: joint === 'Hips' ? 0.5 : 0.8 };
+    detours, feet, movesBody, limit: movesBody ? 0.5 : 0.8 };
 }
 
 function acceptPosition(session, walk, accepted, direction, target, candidate) {
@@ -248,12 +252,12 @@ function autoPositionStep(session, walk, accepted, direction, target) {
 }
 
 function positionStep(session, walk, accepted, direction, travel) {
-  const { state, joint, index, origin, count, feet } = walk;
+  const { state, joint, index, origin, count, feet, movesBody } = walk;
   const target = jointPosition(session, accepted.state, joint);
   target[index] = origin[index] + direction * travel;
-  if (joint !== 'Hips' && walk.counts) return autoPositionStep(session, walk, accepted, direction, target);
+  if (!movesBody && walk.counts) return autoPositionStep(session, walk, accepted, direction, target);
   const candidate = copyState(accepted.state);
-  if (joint === 'Hips') {
+  if (movesBody) {
     candidate.hips[index] = (state.hips?.[index] ?? 0) + direction * travel;
     if (Math.abs(candidate.hips[index]) > 0.5 + 1e-10) return null;
     if (feet && !restoreFeet(session, candidate, feet)) return null;
@@ -405,10 +409,10 @@ export function rotateJoint(session, state, options) {
   session.apply(result);
   return result;
 }
-export function upperJoint(joint, steps) {
+export function upperJoint(joint, steps, joints = POSE_JOINTS) {
   if (!Number.isInteger(steps) || steps < 0) return null;
-  let current = POSE_JOINTS.find(j => j.name === joint);
-  for (let i = 0; i < steps && current; i++) current = POSE_JOINTS.find(j => j.name === current.parent);
+  let current = joints.find(j => j.name === joint);
+  for (let i = 0; i < steps && current; i++) current = joints.find(j => j.name === current.parent);
   return current?.name ?? null;
 }
 export function mirrorState(state) {

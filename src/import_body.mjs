@@ -1,5 +1,8 @@
 import * as THREE from 'three';
 import { HELPER_DEFS, mannequinJoints } from './mannequin.mjs';
+import { MANNEQUIN75_JOINT_NUMBERS } from './joint_limits.mjs';
+
+export const DEFAULT_CHEST_BEND = Object.freeze({ enabled: true, softness: 0.5 });
 
 export const IMPORTED_BODIES = [
   { id: 'collector', name: '借金取り(呪祓)', file: '../assets/bodies/imported/collector.glb', height: 1.78 },
@@ -141,7 +144,7 @@ function remapWeights(mesh, indices, sourceNames) {
 }
 
 /** Mixamo のバインド時の形を、回転なしの Moju 23関節と対応する指の骨へ付け替える。 */
-export function importRiggedBody(scene, { height = 1.7 } = {}) {
+export function importRiggedBody(scene, { height = 1.7, id } = {}) {
   if (!scene?.isObject3D) throw new Error('読み込んだ人形の scene を用意してください');
   if (!Number.isFinite(height) || height <= 0) throw new Error('身長は正の有限数にしてください');
   scene.updateWorldMatrix(true, true);
@@ -166,6 +169,7 @@ export function importRiggedBody(scene, { height = 1.7 } = {}) {
   if (!sourceMeshes.length) throw new Error('取り込む人形に SkinnedMesh がありません');
 
   const joints = mannequinJoints();
+  const mannequin75 = id === 'mannequin75';
   const indices = new Map(joints.map((joint, index) => [joint.name, index]));
   const fingers = fingerDefinitions(sourceBones);
   const sourceNames = new Map(MIXAMO_TO_MOJU);
@@ -198,10 +202,91 @@ export function importRiggedBody(scene, { height = 1.7 } = {}) {
   for (const [source, target] of MIXAMO_TO_MOJU) {
     joints[indices.get(target)].position = restPosition(source).clone().applyMatrix4(normalization).toArray();
   }
+  const chestBend = mannequin75 ? { ...DEFAULT_CHEST_BEND } : null;
+  let chestJoin, chestHeight;
+  if (mannequin75) {
+    for (const name of ['abdomen', 'pelvis', 'chest']) {
+      const template = templates.find(part => part.name === name);
+      if (!template) throw new Error(`デッサン人形の部品が見つかりません: ${name}`);
+      template.geometry.computeBoundingBox();
+    }
+    const bounds = name => templates.find(part => part.name === name).geometry.boundingBox;
+    const spine = joints[indices.get('Spine')];
+    // 腰とおなかが重なる区間の中央を、新しい回転軸にする。
+    spine.position[1] = (bounds('abdomen').min.y + bounds('pelvis').max.y) / 2;
+    spine.label = '腰';
+    joints[indices.get('Hips')].label = '腰の土台';
+    joints[indices.get('Chest')].label = '背骨';
+    joints[indices.get('Neck')].parent = 'Chest';
+    for (const side of ['Right', 'Left']) {
+      joints[indices.get(`${side}Shoulder`)].parent = 'Neck';
+      // 表示の線を腰へ引く。スキンとIKでは脚を固定側の Hips に付ける。
+      joints[indices.get(`${side}UpperLeg`)].displayParent = spine.name;
+    }
+    for (const name of ['Hips', 'UpperChest']) joints[indices.get(name)].rotationLocked = true;
+    chestJoin = bounds('abdomen').max.y;
+    chestHeight = bounds('chest').max.y - chestJoin;
+  }
   const extraJoints = fingers.map(({ source, name, parent }) => ({
     name, parent, position: restPosition(source).clone().applyMatrix4(normalization).toArray(),
   }));
   setFingerFrames(joints, extraJoints);
+  const visibleJoints = list => Object.keys(MANNEQUIN75_JOINT_NUMBERS)
+    .map(name => list.find(joint => joint.name === name)).filter(Boolean);
+  const fixedNames = new Set(joints.filter(joint => joint.rotationLocked).map(joint => joint.name));
+  const preparedClips = new WeakMap();
+
+  function prepareCustomMotion(motion) {
+    return { ...motion, keys: motion.keys.map(key => ({
+      ...key, pose: Object.fromEntries(Object.entries(key.pose).filter(([name]) => !fixedNames.has(name))),
+    })) };
+  }
+
+  function prepareClip(clip) {
+    if (preparedClips.has(clip)) return preparedClips.get(clip);
+    const tracks = new Map(clip.tracks.map(track => [track.name, track]));
+    const hipsTurn = tracks.get('Hips.quaternion');
+    if (hipsTurn?.values.some((value, index) => index % 4 !== 3 && Math.abs(value) > 1e-8)) {
+      const rootTurn = tracks.get('Root.quaternion');
+      const hipsMove = tracks.get('Hips.position');
+      const times = [...new Set([hipsTurn, rootTurn, hipsMove].filter(Boolean)
+        .flatMap(track => Array.from(track.times)))].sort((a, b) => a - b);
+      const hipRotationAt = hipsTurn.createInterpolant();
+      const rootRotationAt = rootTurn?.createInterpolant();
+      const hipPositionAt = hipsMove?.createInterpolant();
+      const hipsRest = joints[indices.get('Hips')].position.map((value, axis) =>
+        value - joints[indices.get('Root')].position[axis]);
+      const hipRotation = new THREE.Quaternion(), rootRotation = new THREE.Quaternion();
+      const position = new THREE.Vector3(), turns = [], moves = [];
+      for (const time of times) {
+        hipRotation.fromArray(hipRotationAt.evaluate(time)).normalize();
+        if (rootRotationAt) rootRotation.fromArray(rootRotationAt.evaluate(time));
+        else rootRotation.identity();
+        // Hips の回転を Root に移し、Hips のワールド位置を保つ。
+        rootRotation.multiply(hipRotation).normalize().toArray(turns, turns.length);
+        position.fromArray(hipPositionAt?.evaluate(time) ?? hipsRest)
+          .applyQuaternion(hipRotation.invert()).toArray(moves, moves.length);
+      }
+      tracks.set('Root.quaternion', new THREE.QuaternionKeyframeTrack('Root.quaternion', times, turns));
+      tracks.set('Hips.position', new THREE.VectorKeyframeTrack('Hips.position', times, moves));
+    }
+    for (const name of fixedNames) {
+      const track = tracks.get(`${name}.quaternion`);
+      if (!track) continue;
+      const values = new Float32Array(track.values.length);
+      for (let i = 3; i < values.length; i += 4) values[i] = 1;
+      tracks.set(track.name, new THREE.QuaternionKeyframeTrack(track.name, track.times, values));
+    }
+    const result = new THREE.AnimationClip(clip.name, clip.duration, [...tracks.values()], clip.blendMode);
+    if (clip.userData) result.userData = clip.userData;
+    preparedClips.set(clip, result);
+    return result;
+  }
+
+  function setChestBend({ enabled, softness }) {
+    chestBend.enabled = Boolean(enabled);
+    chestBend.softness = Number.isFinite(softness) ? THREE.MathUtils.clamp(softness, 0, 1) : DEFAULT_CHEST_BEND.softness;
+  }
 
   function build() {
     const bodyJoints = copyJoints(joints);
@@ -212,6 +297,7 @@ export function importRiggedBody(scene, { height = 1.7 } = {}) {
     for (const joint of bodyJoints) {
       const bone = new THREE.Bone();
       bone.name = joint.name;
+      if (joint.rotationLocked) bone.userData.rotationLocked = true;
       bone.position.fromArray(joint.position);
       bones[joint.name] = bone;
       if (joint.parent === null) group.add(bone);
@@ -250,9 +336,43 @@ export function importRiggedBody(scene, { height = 1.7 } = {}) {
       mesh.bind(skeleton, new THREE.Matrix4());
       return mesh;
     });
+    let syncChestBend;
+    if (chestBend) {
+      const chest = meshes.find(mesh => mesh.name === 'chest');
+      const positions = chest.geometry.getAttribute('position');
+      const skinIndex = chest.geometry.getAttribute('skinIndex');
+      const skinWeight = chest.geometry.getAttribute('skinWeight');
+      const waistIndex = indices.get('Spine'), chestIndex = indices.get('Chest');
+      const rigidIndices = skinIndex.array.slice();
+      const rigidWeights = skinWeight.array.slice();
+      let previousStrength;
+      syncChestBend = () => {
+        const strength = chestBend.enabled ? chestBend.softness : -1;
+        if (strength === previousStrength) return;
+        previousStrength = strength;
+        if (chestBend.enabled) {
+          const transition = chestHeight * (0.2 + 0.7 * strength);
+          for (let vertex = 0; vertex < positions.count; vertex++) {
+            const chestWeight = THREE.MathUtils.smoothstep(positions.getY(vertex), chestJoin, chestJoin + transition);
+            skinIndex.setXYZW(vertex, chestIndex, waistIndex, 0, 0);
+            skinWeight.setXYZW(vertex, chestWeight, 1 - chestWeight, 0, 0);
+          }
+        } else {
+          skinIndex.array.set(rigidIndices);
+          skinWeight.array.set(rigidWeights);
+        }
+        skinIndex.needsUpdate = true;
+        skinWeight.needsUpdate = true;
+      };
+      syncChestBend();
+    }
     group.updateMatrixWorld(true);
-    return { group, skeleton, meshes, bones, helpers, joints: bodyJoints, extraBones, extraJoints: copyJoints(extraJoints) };
+    const bodyExtraJoints = copyJoints(extraJoints);
+    return { group, skeleton, meshes, bones, helpers, joints: bodyJoints, extraBones, extraJoints: bodyExtraJoints,
+      ...(mannequin75 && { poseJoints: visibleJoints(bodyJoints), syncChestBend }) };
   }
 
-  return { joints: copyJoints(joints), extraJoints: copyJoints(extraJoints), build };
+  const rigJoints = copyJoints(joints);
+  return { joints: rigJoints, extraJoints: copyJoints(extraJoints), build,
+    ...(mannequin75 && { poseJoints: visibleJoints(rigJoints), chestBend, setChestBend, prepareClip, prepareCustomMotion }) };
 }

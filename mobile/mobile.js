@@ -226,7 +226,7 @@ export async function start() {
       .catch(error => { importedScene = null; throw error; });
     const source = await importedScene;
     if (rigHeight !== importedHeight) {
-      importedRig = importRiggedBody(source, { height: importedHeight });
+      importedRig = importRiggedBody(source, { height: importedHeight, id: MOBILE_IMPORTED_BODY.id });
       rigHeight = importedHeight;
     }
     return { ...importedRig.build(), rig: importedRig };
@@ -284,7 +284,8 @@ export async function start() {
           const rig = target.body.rig;
           const sourceBody = rig ? rig.build() : buildMannequinBody(target.params);
           try {
-            [clip] = retargetCustomClips([motion], sourceBody, target.body.joints, target.options);
+            const custom = rig?.prepareCustomMotion?.(motion) ?? motion;
+            [clip] = retargetCustomClips([custom], sourceBody, target.body.joints, target.options);
           } finally { disposeBody(sourceBody); }
         }
       } else if (name.startsWith('s/')) {
@@ -296,7 +297,7 @@ export async function start() {
         clip = (await target.standard).find(item => item.name === name);
       }
       if (!clip) throw new Error(`動き「${labels.get(name) ?? name}」を見つけられませんでした`);
-      if (target.bodyId) return clip;
+      if (target.bodyId) return target.body.rig?.prepareClip?.(clip) ?? clip;
       target.volumes ??= mannequinVolumes(target.params, target.body.joints);
       return clearArms(clip, target.body.joints, target.volumes, target.options.clearance);
     })();
@@ -473,7 +474,16 @@ export async function start() {
     renderOffsets();
   }
   function renderOffsets() {
-    const joint = $('#offset-joint').value;
+    const select = $('#offset-joint');
+    const poseJoints = context?.body.poseJoints;
+    for (const [index, option] of [...select.options].entries()) {
+      const joint = OFFSET_JOINTS[index];
+      const visible = poseJoints?.find(item => item.name === joint.name);
+      option.hidden = option.disabled = !!poseJoints && !visible;
+      option.textContent = visible && ['Spine', 'Chest'].includes(joint.name) ? visible.label : joint.label;
+    }
+    if (select.selectedOptions[0]?.disabled) select.value = 'Spine';
+    const joint = select.value;
     const name = state.selectedMotion;
     $('#offset-motion').textContent = `対象の動き: ${labels.get(name)}`;
     $('#offset-settings').replaceChildren();

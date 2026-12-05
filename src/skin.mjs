@@ -290,7 +290,7 @@ function validatePose(bones, pose) {
 export function setPose(bones, pose, helpers) {
   validatePose(bones, pose);
   for (const [name, bone] of Object.entries(bones)) {
-    const angles = Object.hasOwn(pose, name) ? pose[name] : [0, 0, 0];
+    const angles = !bone.userData?.rotationLocked && Object.hasOwn(pose, name) ? pose[name] : [0, 0, 0];
     bone.rotation.set(...angles.map(THREE.MathUtils.degToRad), 'XYZ');
   }
   if (helpers) updateHelpers({ bones, helpers });

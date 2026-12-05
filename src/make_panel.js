@@ -5,10 +5,10 @@ import { defaultCustomMotion, normalizeCustomMotion, addMiddleKey, removeKey,
   moveKey, setKeyState, stateAt } from './custom_motion.mjs';
 import { POLISH_INFO, DEFAULT_POLISH, RECOMMENDED_POLISH, normalizePolish } from './motion_polish.mjs';
 import { LIMIT_INFO } from './joint_limits.mjs';
+import { DEFAULT_CHEST_BEND } from './import_body.mjs';
 
 const copy = value => JSON.parse(JSON.stringify(value));
 const standing = () => ({ pose: {}, hips: [0, 0, 0] });
-const jointLabels = new Map(POSE_JOINTS.map(joint => [joint.name, joint.label]));
 const limbJoint = name => /^(Left|Right)(Hand|Toes)$/.test(name) ? name
   : /^(Left|Right)Foot$/.test(name) ? name.replace(/Foot$/, 'Toes') : null;
 const node = (tag, text, className) => {
@@ -18,14 +18,57 @@ const node = (tag, text, className) => {
   return result;
 };
 
+export function createChestBendControls(getRig, onChange) {
+  const element = node('div');
+  Object.assign(element.style, { flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem 1rem' });
+  const enabled = node('input');
+  enabled.type = 'checkbox';
+  const toggle = node('label');
+  toggle.append(enabled, '胸の部品もやわらかく曲げる');
+  const softness = node('input');
+  Object.assign(softness, { type: 'range', min: 0, max: 1, step: 0.01 });
+  const range = node('label', 'やわらかさ');
+  range.append(softness);
+  for (const label of [toggle, range]) {
+    Object.assign(label.style, { display: 'inline-flex', alignItems: 'center', gap: '0.4rem' });
+  }
+  const reset = node('button', '初期値に戻す');
+  reset.type = 'button';
+  element.append(toggle, range, reset);
+  function sync() {
+    const settings = getRig()?.chestBend;
+    element.hidden = !settings;
+    element.style.display = settings ? 'flex' : 'none';
+    if (!settings) return;
+    enabled.checked = settings.enabled;
+    softness.value = settings.softness;
+    softness.disabled = !settings.enabled;
+  }
+  function update(settings) {
+    getRig()?.setChestBend?.(settings);
+    sync();
+    onChange();
+  }
+  const read = () => ({ enabled: enabled.checked, softness: softness.valueAsNumber });
+  enabled.addEventListener('change', () => update(read()));
+  softness.addEventListener('input', () => update(read()));
+  reset.addEventListener('click', () => update(DEFAULT_CHEST_BEND));
+  sync();
+  return { element, sync };
+}
+
 /** 操作と表示だけを担当し、姿勢・可動範囲・補間は共通の計算部品に任せる。 */
-export function createMakePanel({ panel, viewer, camera, controls, getState, getBody, getRig = () => null, onPose, onChange, preview, guard }) {
+export function createMakePanel({
+  panel, viewer, camera, controls, getState, getBody, getRig = () => null,
+  onPose, onChange, onChestBend = () => {}, preview, guard,
+}) {
   panel.classList.add('make-panel');
   const hasOverlay = !!viewer && !!camera;
   let active = false, selectedName = null, keyIndex = 0, joint = 'Hips';
   let mode = 'position', bodyMode = mode, axis = 'x', chain = 'auto', pinFeet = true, upper = 0;
   let session = null, bodyKey = null, formMode = null;
   let fingerRig = null, fingerJoints = [], fingerDots = [];
+  let bodyJoints = POSE_JOINTS, jointLines = [];
   let closeUp = null;
   let rangeInput, rangeOutput, rangeLimits, rangeHint, undoButton;
   let gesture = null, pendingValue = null, frame = null;
@@ -43,7 +86,8 @@ export function createMakePanel({ panel, viewer, camera, controls, getState, get
   const keyState = () => motion()?.keys[keyIndex];
   const selectedFinger = () => fingerJoints.find(item => item.name === joint);
   const selectedLimb = () => selectedFinger()?.limb ?? limbJoint(joint);
-  const targetJoint = () => mode === 'angle' ? upperJoint(joint, upper) ?? joint : joint;
+  const waist = () => fingerRig?.poseJoints ? 'Spine' : 'Hips';
+  const targetJoint = () => mode === 'angle' ? upperJoint(joint, upper, bodyJoints) ?? joint : joint;
   const options = () => ({ joint: targetJoint(), axis, chain, pinFeet });
   function ensureSession() {
     const rig = getRig();
@@ -109,7 +153,7 @@ export function createMakePanel({ panel, viewer, camera, controls, getState, get
     const value = mode === 'position'
       ? jointPosition(currentSession, state, currentOptions.joint)[['x', 'y', 'z'].indexOf(axis)]
       : null;
-    const limit = joint === 'Hips' ? 0.5 : 0.8;
+    const limit = joint === waist() ? 0.5 : 0.8;
     const range = mode === 'position' ? { min: value - limit, max: value + limit, value }
       : angleRange(currentSession, state, currentOptions);
     rangeInput.min = String(range.min);
@@ -221,7 +265,7 @@ export function createMakePanel({ panel, viewer, camera, controls, getState, get
   }
   function selectJoint(name) {
     const finger = fingerJoints.some(item => item.name === name);
-    if (!finger && !jointLabels.has(name)) return;
+    if (!finger && !bodyJoints.some(item => item.name === name)) return;
     finishGesture(); joint = name; mode = finger ? 'angle' : bodyMode; upper = 0;
     if (closeUp && closeUp.limb !== selectedLimb()) restoreView();
     controlsChanged(); updateOverlay();
@@ -298,6 +342,13 @@ export function createMakePanel({ panel, viewer, camera, controls, getState, get
       });
     }
     renderNameForm(first);
+    if (getRig()?.chestBend) {
+      const chest = createChestBendControls(getRig, () => {
+        getBody()?.syncChestBend?.();
+        onChestBend();
+      });
+      first.append(chest.element);
+    }
     if (!current) return;
 
     const keys = node('section', undefined, 'make-section make-key-section'); panel.append(keys);
@@ -347,7 +398,7 @@ export function createMakePanel({ panel, viewer, camera, controls, getState, get
     pose.addEventListener('focusin', restoreKey);
     const row1 = node('div', undefined, 'make-pose-row'); pose.append(row1);
     const joints = node('div', undefined, 'make-field'); row1.append(joints);
-    select(joints, '関節', [...POSE_JOINTS, ...fingerJoints].map(({ name, label, group }) => [name, label, group]),
+    select(joints, '関節', [...bodyJoints, ...fingerJoints].map(({ name, label, group }) => [name, label, group]),
       joint, selectJoint, 'make-joint');
     if (finger) row1.style.gridTemplateColumns = 'minmax(0, 1fr) auto';
     if (closeUp || (finger && hasOverlay && controls)) {
@@ -372,13 +423,14 @@ export function createMakePanel({ panel, viewer, camera, controls, getState, get
     const followers = node('div', undefined, 'make-field'); row2.append(followers);
     if (mode === 'angle' && !finger) {
       const targets = [0, 1, 2].flatMap(steps => {
-        const name = upperJoint(joint, steps);
-        return name ? [[steps, steps === 0 ? '選んだ関節' : `${steps} 個上（${jointLabels.get(name)}）`]] : [];
+        const name = upperJoint(joint, steps, bodyJoints);
+        const label = bodyJoints.find(item => item.name === name)?.label;
+        return name ? [[steps, steps === 0 ? '選んだ関節' : `${steps} 個上（${label}）`]] : [];
       });
       select(followers, '回す関節', targets, upper, value => { upper = Number(value); controlsChanged(); }, 'make-upper');
     }
     if (mode === 'position') {
-      if (joint === 'Hips') check(followers, '足を床に付けたまま', pinFeet, value => { pinFeet = value; controlsChanged(); });
+      if (joint === waist()) check(followers, '足を床に付けたまま', pinFeet, value => { pinFeet = value; controlsChanged(); });
       else select(followers, '付いてくる関節', [['auto', '自動(順に上へ)'], ...[1, 2, 3].map(value => [value, `${value} 個上まで`])], chain,
         value => { chain = value === 'auto' ? value : Number(value); controlsChanged(); }, 'make-chain');
     }
@@ -416,7 +468,7 @@ export function createMakePanel({ panel, viewer, camera, controls, getState, get
     undoButton.disabled = !history().length;
     button(actions, 'この関節を立ち姿に戻す', () => {
       const state = copy(keyState()); delete state.pose[joint];
-      if (joint === 'Hips') state.hips = [0, 0, 0];
+      if (joint === waist()) state.hips = [0, 0, 0];
       edit(setKeyState(motion(), keyIndex, state));
     });
     button(actions, 'このコマを立ち姿に戻す', () => edit(setKeyState(motion(), keyIndex, standing())));
@@ -489,7 +541,7 @@ export function createMakePanel({ panel, viewer, camera, controls, getState, get
     overlay.append(dot);
     return { ...item, dot };
   }
-  const dots = (hasOverlay ? POSE_JOINTS : []).map(makeDot);
+  let dots = (hasOverlay ? bodyJoints : []).map(makeDot);
   function fingerAt(event, item) {
     let nearest = item.name, nearestDistance = Infinity, priority = -Infinity;
     // 玉の中心に近い順に選ぶ。透明な当たり判定の重なり順には依存しない。
@@ -509,6 +561,7 @@ export function createMakePanel({ panel, viewer, camera, controls, getState, get
     if (rig === fingerRig) return;
     restoreView();
     fingerRig = rig;
+    bodyJoints = rig?.poseJoints ?? POSE_JOINTS;
     fingerJoints = (rig?.extraJoints ?? []).map(({ name }) => {
       const side = name.startsWith('Left') ? 'Left' : 'Right';
       const toe = name.startsWith(`${side}Toe`);
@@ -517,8 +570,27 @@ export function createMakePanel({ panel, viewer, camera, controls, getState, get
       const label = LIMIT_INFO[name.replace(/^(Left|Right)/, '')].label.replace(/^左右の(足の)?/, '');
       return { name, label: `${prefix}・${label}`, group: `${prefix}の指`, kind, limb: `${side}${toe ? 'Toes' : 'Hand'}` };
     });
-    if (!jointLabels.has(joint) && !fingerJoints.some(item => item.name === joint)) {
-      joint = 'Hips'; mode = bodyMode; upper = 0;
+    if (!bodyJoints.some(item => item.name === joint) && !fingerJoints.some(item => item.name === joint)) {
+      joint = waist(); mode = bodyMode;
+    }
+    upper = 0;
+    for (const { dot } of dots) dot.remove();
+    for (const { line } of jointLines) line.remove();
+    dots = hasOverlay ? bodyJoints.map(makeDot) : [];
+    jointLines = [];
+    if (overlay && rig?.poseJoints) {
+      const byName = new Map(dots.map(({ name, dot }) => [name, dot]));
+      for (const item of bodyJoints) {
+        const parent = byName.get(item.displayParent ?? item.parent);
+        if (!parent) continue;
+        const line = node('span');
+        Object.assign(line.style, {
+          position: 'absolute', height: '1px', background: 'var(--make-dot-border, #275e4bb3)',
+          transformOrigin: 'left center',
+        });
+        overlay.prepend(line);
+        jointLines.push({ line, from: parent, to: byName.get(item.name) });
+      }
     }
     for (const { dot } of fingerDots) dot.remove();
     fingerDots = hasOverlay ? fingerJoints.map(makeDot) : [];
@@ -621,6 +693,16 @@ export function createMakePanel({ panel, viewer, camera, controls, getState, get
       const sameFinger = fingerLimb && !fingerLimb.endsWith('Toes') && name.slice(0, -1) === joint.slice(0, -1);
       dot.style.zIndex = String(fingerLimb ? 110 + (name === joint ? 202 : sameFinger ? 101 : 0) + depth
         : name === joint ? 101 : depth);
+    }
+    for (const { line, from, to } of jointLines) {
+      line.hidden = from.hidden || to.hidden;
+      if (line.hidden) continue;
+      const dx = parseFloat(to.style.left) - parseFloat(from.style.left);
+      const dy = parseFloat(to.style.top) - parseFloat(from.style.top);
+      line.style.left = from.style.left;
+      line.style.top = from.style.top;
+      line.style.width = `${Math.hypot(dx, dy)}px`;
+      line.style.transform = `rotate(${Math.atan2(dy, dx)}rad)`;
     }
   }
   function refresh({ clearHistory = false } = {}) {

@@ -32,6 +32,15 @@ const RIGHT_LIMITS = Object.freeze(Object.fromEntries(
 
 export const DEFAULT_LIMITS = Object.freeze({ ...CENTER_LIMITS, ...LEFT_LIMITS, ...RIGHT_LIMITS });
 
+export const MANNEQUIN75_JOINT_NUMBERS = Object.freeze(Object.fromEntries([
+  'RightUpperArm', 'RightLowerArm', 'RightHand', 'RightUpperLeg', 'RightLowerLeg', 'RightFoot',
+  'LeftUpperArm', 'LeftLowerArm', 'LeftHand', 'LeftUpperLeg', 'LeftLowerLeg', 'LeftFoot',
+  'Spine', 'Chest', 'Neck', 'Head', 'RightShoulder', 'LeftShoulder',
+  ...['Right', 'Left'].flatMap(side => ['Thumb', 'Index', 'Middle', 'Ring', 'Little']
+    .flatMap(finger => [1, 2, 3].map(segment => side + finger + segment))),
+  ...['Right', 'Left'].flatMap(side => [1, 2, 3, 4, 5].map(toe => side + 'Toe' + toe)),
+].map((name, index) => [name, index + 1])));
+
 const FINGER_LABELS = Object.freeze({
   ...Object.fromEntries(Object.entries({
     Thumb: '親指', Index: '人さし指', Middle: '中指', Ring: '薬指', Little: '小指',
