@@ -1,10 +1,26 @@
+import { easeProgress, setSpanDuration } from './custom_motion.mjs';
+
 export const SHELF_DRAG_TYPE = 'application/x-moju-shelf-pose';
 export const FRAME_TIME = 1 / 30;
 const KEY_GAP = 0.01;
 const EPSILON = 1e-9;
+const DEFAULT_STRENGTH = 0.5;
+const SPAN_EASES = [
+  ['linear', '一定', '一定'],
+  ['ease', 'ゆっくり始まりゆっくり止まる', 'ゆっくり始まり止まる'],
+  ['in', 'だんだん速く', 'だんだん速く'],
+  ['out', 'だんだん遅く', 'だんだん遅く'],
+  ['anticipate', 'ためてから一気に', 'ためて一気に'],
+  ['snap', '一気に動いてから止まる', '一気に動いて止まる'],
+];
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 const roundTime = time => Math.round(time * 1e9) / 1e9;
 const labelTime = time => time.toFixed(2);
+
+// ループの最後の帯は補間処理と同じく終端キーの速さを使う。
+function spanEaseIndex(motion, index) {
+  return motion.loop && index === motion.keys.length - 2 ? index + 1 : index;
+}
 
 export function keyAtTime(motion, time) {
   return motion.keys.findIndex(key => Math.abs(key.t - time) <= EPSILON);
@@ -50,7 +66,7 @@ function ticks(duration, width) {
 
 export function createTimeline({
   getMotion, getTime, getSelection, isActive, guard, onSeek, onSelect,
-  onMove, onAdd, onDelete, onPaste, onShelfDrop, onPlay, onPause,
+  onMove, onAdd, onDelete, onPaste, onShelfDrop, onPlay, onPause, onEditSpan,
 }) {
   const doc = document;
   const element = doc.createElement('section');
@@ -87,6 +103,7 @@ export function createTimeline({
   const axis = add(track, 'div', 'make-timeline-axis');
   const ruler = add(axis, 'div', 'make-timeline-ruler');
   const keys = add(axis, 'div', 'make-timeline-keys');
+  const bands = add(axis, 'div', 'make-timeline-spans');
   const playhead = add(axis, 'div', 'make-timeline-playhead');
   playhead.setAttribute('aria-hidden', 'true');
   add(playhead, 'div', 'make-timeline-playhead-grip');
@@ -98,8 +115,48 @@ export function createTimeline({
   const menu = add(element, 'div', 'make-timeline-menu');
   menu.hidden = true;
 
+  const spanEditor = add(element, 'section', 'make-timeline-span-editor');
+  spanEditor.hidden = true;
+  spanEditor.setAttribute('aria-label', '選んだ帯');
+  const timing = add(spanEditor, 'div', 'make-timeline-span-timing');
+  const durationLabel = add(timing, 'label', '', '帯の長さ（秒）');
+  const durationInput = add(durationLabel, 'input');
+  Object.assign(durationInput, { id: 'make-span-duration', type: 'number', min: '0.01', max: '10', step: '0.01' });
+  const shiftLabel = add(timing, 'label', 'make-check');
+  const shiftLater = add(shiftLabel, 'input');
+  Object.assign(shiftLater, { type: 'checkbox', checked: true });
+  add(shiftLabel, 'span', '', '後ろもずらす');
+  const spanStatus = add(spanEditor, 'p', 'make-timeline-span-status');
+  spanStatus.setAttribute('role', 'status');
+  const choices = add(spanEditor, 'div', 'make-timeline-span-eases');
+  choices.setAttribute('role', 'group');
+  choices.setAttribute('aria-label', '帯の速さの付き方');
+  const easeButtons = SPAN_EASES.map(([kind, name]) => {
+    const control = button(choices, '', undefined, () => changeSpanEase(kind));
+    control.dataset.ease = kind;
+    const svg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 36 24');
+    svg.setAttribute('aria-hidden', 'true');
+    const curve = doc.createElementNS(svg.namespaceURI, 'polyline');
+    curve.setAttribute('points', Array.from({ length: 21 }, (_, i) =>
+      `${2 + 32 * i / 20},${22 - 20 * easeProgress(kind, DEFAULT_STRENGTH, i / 20)}`).join(' '));
+    svg.append(curve);
+    control.append(svg);
+    add(control, 'span', '', name);
+    return control;
+  });
+  const strengthLabel = add(spanEditor, 'label', '', '強さ');
+  const strengthInput = add(strengthLabel, 'input');
+  Object.assign(strengthInput, { id: 'make-span-strength', type: 'range', min: '0', max: '1', step: '0.01' });
+  const resets = add(spanEditor, 'div', 'make-actions');
+  const resetSpan = button(resets, '', '全体の設定に戻す', () => resetSpanEase(false));
+  const resetAllSpans = button(resets, '', '全部の帯を全体の設定に戻す', () => resetSpanEase(true));
+  add(spanEditor, 'p', '', 'おすすめ: 打つ・蹴る ＝ ためてから一気に・短く');
+
   let zoom = 1, rememberedScroll = 0, playing = false, pointer = null, copiedPose = null;
   let marks = [], times = [], tickWidth = 0, tickDuration = null, shownIndex = -1;
+  let spans = [], selectedSpan = -1, shownSpan = -1, spanMotion = null;
+  const spanLength = (motion, index) => roundTime(motion.keys[index + 1].t - motion.keys[index].t);
   scroller.addEventListener('scroll', () => { rememberedScroll = scroller.scrollLeft; });
   function percent(time) { return `${100 * time / getMotion().duration}%`; }
   function timeFromX(x) {
@@ -148,6 +205,101 @@ export function createTimeline({
     guard(() => changeZoom(event.deltaY < 0 ? 1.25 : 1 / 1.25, event.clientX));
   }, { passive: false });
 
+  function spanSettings(motion, index) {
+    const key = motion.keys[spanEaseIndex(motion, index)];
+    const overall = motion.ease === 'linear' ? 'linear' : 'ease';
+    return { kind: key.ease ?? overall, strength: key.easeStrength ?? DEFAULT_STRENGTH };
+  }
+  function setSpanStatus(message = '', invalid = false) {
+    spanStatus.textContent = message;
+    if (invalid) durationInput.setAttribute('aria-invalid', 'true');
+    else durationInput.removeAttribute('aria-invalid');
+  }
+  function updateSpans(motion, changed) {
+    const structureChanged = spanMotion?.name !== motion.name || spans.length !== motion.keys.length - 1;
+    if (spanMotion !== motion) setSpanStatus();
+    if (structureChanged) {
+      selectedSpan = -1;
+      bands.replaceChildren();
+      spans = motion.keys.slice(1).map((_, index) => {
+        const control = button(bands, 'make-timeline-span', undefined, () => selectSpan(index));
+        control.dataset.index = index;
+        add(control, 'span', 'make-timeline-span-caption');
+        return control;
+      });
+    }
+    if (changed || spanMotion !== motion || shownSpan !== selectedSpan) {
+      spans.forEach((control, index) => {
+        const seconds = spanLength(motion, index);
+        const { kind } = spanSettings(motion, index);
+        const [, name, caption] = SPAN_EASES.find(([value]) => value === kind);
+        control.style.left = percent(motion.keys[index].t);
+        control.style.width = percent(seconds);
+        control.firstChild.textContent = `${labelTime(seconds)}秒・${caption}`;
+        control.setAttribute('aria-label', `帯 ${index + 1}、${labelTime(seconds)}秒、${name}`);
+        control.setAttribute('aria-pressed', String(index === selectedSpan));
+      });
+      spanEditor.hidden = selectedSpan < 0;
+      if (selectedSpan >= 0) {
+        const { kind, strength } = spanSettings(motion, selectedSpan);
+        durationInput.value = spanLength(motion, selectedSpan);
+        strengthInput.value = strength;
+        strengthInput.disabled = kind === 'linear';
+        easeButtons.forEach(control => control.setAttribute('aria-pressed', String(control.dataset.ease === kind)));
+        resetSpan.disabled = motion.keys[spanEaseIndex(motion, selectedSpan)].ease === undefined;
+        resetAllSpans.disabled = !motion.keys.some(key => key.ease !== undefined);
+      }
+      shownSpan = selectedSpan;
+      spanMotion = motion;
+    }
+  }
+  function selectSpan(index) {
+    if (!isActive()) return;
+    track.focus({ preventScroll: true });
+    selectedSpan = index;
+    setSpanStatus();
+    update();
+    durationInput.value = spanLength(getMotion(), index);
+  }
+  function resizeSpan(index, seconds, shift, fromInput = false) {
+    const motion = getMotion();
+    const { motion: next, error } = setSpanDuration(motion, index, seconds, { shiftLater: shift });
+    setSpanStatus(error, fromInput && !!error);
+    if (error) return;
+    if (seconds !== spanLength(motion, index)) onEditSpan(next);
+    durationInput.value = spanLength(getMotion(), index);
+  }
+  function changeSpanEase(kind, strength = spanSettings(getMotion(), selectedSpan).strength) {
+    const motion = getMotion();
+    const index = spanEaseIndex(motion, selectedSpan);
+    const key = motion.keys[index];
+    if (key.ease === kind && key.easeStrength === strength) return;
+    setSpanStatus();
+    const keys = motion.keys.slice();
+    keys[index] = { ...key, ease: kind, easeStrength: strength };
+    onEditSpan({ ...motion, keys });
+  }
+  function resetSpanEase(all) {
+    const motion = getMotion();
+    const index = spanEaseIndex(motion, selectedSpan);
+    setSpanStatus();
+    const keys = motion.keys.map((key, i) => {
+      if ((!all && i !== index) || key.ease === undefined) return key;
+      const { ease, easeStrength, ...rest } = key;
+      return rest;
+    });
+    onEditSpan({ ...motion, keys });
+  }
+  durationInput.addEventListener('input', () => setSpanStatus());
+  durationInput.addEventListener('change', () => guard(() => {
+    if (selectedSpan >= 0) resizeSpan(selectedSpan, durationInput.valueAsNumber, shiftLater.checked, true);
+  }));
+  strengthInput.addEventListener('change', () => guard(() => {
+    if (selectedSpan >= 0 && !strengthInput.disabled) {
+      changeSpanEase(spanSettings(getMotion(), selectedSpan).kind, strengthInput.valueAsNumber);
+    }
+  }));
+
   function update({ reveal = false } = {}) {
     const motion = getMotion();
     if (!motion) return;
@@ -185,6 +337,7 @@ export function createTimeline({
       }
       shownIndex = selected;
     }
+    updateSpans(motion, changed);
     playhead.style.left = percent(time);
     clock.value = `${labelTime(time)} / ${labelTime(motion.duration)} 秒`;
     renderRuler();
@@ -192,6 +345,7 @@ export function createTimeline({
   }
 
   function select(index) {
+    selectedSpan = -1;
     onSelect(index);
     marks[index]?.focus({ preventScroll: true });
   }
@@ -214,7 +368,10 @@ export function createTimeline({
   function closeMenu() { menu.hidden = true; }
   function showMenu(index, time, x, y) {
     if (!isActive()) return;
-    if (index >= 0) onSelect(index);
+    if (index >= 0) {
+      selectedSpan = -1;
+      onSelect(index);
+    }
     menu.replaceChildren();
     const remove = button(menu, '', '消す', () => { closeMenu(); onDelete(index); track.focus({ preventScroll: true }); });
     remove.disabled = !isMiddleKey(getMotion(), index);
@@ -254,11 +411,15 @@ export function createTimeline({
     }
   }
   track.addEventListener('pointerdown', event => {
-    if (!isActive() || pointer || event.button !== 0 || event.target.closest('label')) return;
+    if (!isActive() || pointer || event.button !== 0 ||
+        event.target.closest('label, .make-timeline-span')) return;
     const index = hitKey(event);
     const scrub = index < 0 && !!event.target.closest('.make-timeline-ruler, .make-timeline-playhead');
+    const resize = index > 0 && event.altKey;
     const operation = pointer = { id: event.pointerId, index, scrub, x: event.clientX, y: event.clientY,
-      startTime: index < 0 ? null : times[index], moved: false, longPressed: false };
+      startTime: index < 0 ? null : times[index], resize,
+      secondsPerPixel: resize ? getMotion().duration / Math.max(1, axis.getBoundingClientRect().width) : 0,
+      moved: false, longPressed: false };
     if (scrub || index >= 0) capture(event);
     if (scrub) {
       guard(() => { track.focus({ preventScroll: true }); onSeek(timeFromX(event.clientX), false, false); });
@@ -278,7 +439,10 @@ export function createTimeline({
       clearTimeout(operation.timer);
     }
     if (operation.scrub) guard(() => onSeek(timeFromX(event.clientX), false, false));
-    else if (operation.moved && isMiddleKey(getMotion(), operation.index)) {
+    else if (operation.moved && operation.resize) {
+      const time = operation.startTime + (event.clientX - operation.x) * operation.secondsPerPixel;
+      marks[operation.index].style.left = percent(Math.max(time, times[operation.index - 1] + KEY_GAP));
+    } else if (operation.moved && isMiddleKey(getMotion(), operation.index)) {
       const time = operation.startTime + timeFromX(event.clientX) - timeFromX(operation.x);
       marks[operation.index].style.left = percent(boundedKeyTime(getMotion(), operation.index, time));
     }
@@ -300,7 +464,11 @@ export function createTimeline({
         track.focus({ preventScroll: true });
         onSeek(timeFromX(event.clientX));
       } else if (index >= 0) {
-        if (moved) move(index, startTime + timeFromX(event.clientX) - timeFromX(x));
+        if (moved && operation.resize) {
+          const seconds = roundTime(startTime - times[index - 1] + (event.clientX - x) * operation.secondsPerPixel);
+          selectSpan(index - 1);
+          resizeSpan(index - 1, seconds, true);
+        } else if (moved) move(index, startTime + timeFromX(event.clientX) - timeFromX(x));
         else select(index);
       }
     });
@@ -322,7 +490,7 @@ export function createTimeline({
     guard(() => onShelfDrop(id, index < 0 ? timeFromX(event.clientX) : times[index]));
   });
 
-  const nativeKeys = 'input, select, textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="tablist"]';
+  const nativeKeys = 'input, select, textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="tablist"], .make-timeline-span-editor';
   doc.addEventListener('keydown', event => {
     if (!isActive() || event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
         event.ctrlKey || event.altKey || event.metaKey ||

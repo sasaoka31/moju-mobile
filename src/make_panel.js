@@ -201,11 +201,18 @@ export function createMakePanel({
     state.custom = state.custom.map(item => item.name === selectedName ? next : item);
     keyIndex = Math.min(keyIndex, next.keys.length - 1);
   }
-  function edit(next, index = keyIndex) {
+  function edit(next, index = keyIndex, { preserveCursor = false } = {}) {
     pausePlayback(false);
     finishGesture();
     pushUndo();
     replaceMotion(next);
+    if (preserveCursor) {
+      const { duration } = motion();
+      if (viewingTime !== null) viewingTime = Math.min(viewingTime, duration);
+      panel.querySelector('#make-duration').value = duration;
+      notify(); showCursor(); refreshRange();
+      return;
+    }
     keyIndex = Math.min(index, motion().keys.length - 1);
     notify(); showPose(); render();
   }
@@ -276,6 +283,7 @@ export function createMakePanel({
     onMove: moveTimelineKey, onAdd: addTimelineKey, onDelete: deleteTimelineKey,
     onPaste: (time, pose) => editPose(() => pose, time), onShelfDrop: insertShelfPose,
     onPlay: playTimeline, onPause: () => pausePlayback(),
+    onEditSpan: next => edit(next, keyIndex, { preserveCursor: true }),
   });
   timeline.setPlaying(false);
   function cancelRangeTask() {

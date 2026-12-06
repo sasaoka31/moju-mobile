@@ -6,6 +6,11 @@ import { retargetClips } from './motions.mjs';
 import { applyFingerPose } from './skin.mjs';
 
 export const CUSTOM_PREFIX = 'u/';
+const MIN_DURATION = 0.2;
+const MAX_DURATION = 10;
+const MIN_KEY_GAP = 0.01;
+const DEFAULT_EASE_STRENGTH = 0.5;
+const spanEases = new Set(['linear', 'ease', 'in', 'out', 'anticipate', 'snap']);
 const jointNames = new Set(mannequinJoints().filter(j => j.name !== 'Root').map(j => j.name));
 const knownJoint = name => jointNames.has(name) || (/^(Left|Right)/.test(name) && !!limitsFor(name));
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -19,6 +24,30 @@ const cleanState = value => ({
     .filter(([name, angles]) => knownJoint(name) && vector(angles)).map(([name, angles]) => [name, [...angles]]))),
   hips: vector(value?.hips) ? [...value.hips] : [0, 0, 0],
 });
+const cleanSpanEase = ({ ease, easeStrength = DEFAULT_EASE_STRENGTH }) =>
+  spanEases.has(ease) && Number.isFinite(easeStrength) && easeStrength >= 0 && easeStrength <= 1
+    ? { ease, easeStrength } : {};
+
+const smoothstep = alpha => alpha * alpha * (3 - 2 * alpha);
+export function easeProgress(kind, strength, alpha) {
+  const progress = bound(Number.isFinite(alpha) ? alpha : 0, 0, 1);
+  const amount = Number.isFinite(strength) ? bound(strength, 0, 1) : DEFAULT_EASE_STRENGTH;
+  if (progress === 0 || progress === 1 || amount === 0) return progress;
+  switch (kind) {
+    case 'ease': {
+      const eased = smoothstep(progress);
+      if (amount === DEFAULT_EASE_STRENGTH) return eased;
+      return amount < DEFAULT_EASE_STRENGTH
+        ? MathUtils.lerp(progress, eased, 2 * amount)
+        : MathUtils.lerp(eased, smoothstep(eased), 2 * amount - 1);
+    }
+    case 'in': return progress ** (1 + 2 * amount);
+    case 'out': return 1 - (1 - progress) ** (1 + 2 * amount);
+    case 'anticipate': return progress ** (1 + 6 * amount);
+    case 'snap': return 1 - (1 - progress) ** (1 + 6 * amount);
+    default: return progress;
+  }
+}
 
 export function defaultCustomMotion(name) {
   return { name: cleanName(name), label: '自分で作る動き', duration: 1, loop: false, ease: 'ease',
@@ -31,22 +60,23 @@ export function normalizeCustomMotion(value) {
   const result = {
     name: cleanName(value.name),
     label: typeof value.label === 'string' && value.label.trim() ? value.label : '自分で作る動き',
-    duration: Number.isFinite(value.duration) ? bound(value.duration, 0.2, 10) : 1,
+    duration: Number.isFinite(value.duration) ? bound(value.duration, MIN_DURATION, MAX_DURATION) : 1,
     loop: value.loop === true, ease: value.ease === 'linear' ? 'linear' : 'ease',
     polish: normalizePolish(value.polish),
   };
   const keys = (Array.isArray(value.keys) ? value.keys : []).filter(key => record(key) && Number.isFinite(key.t))
-    .map(key => ({ t: bound(key.t, 0, result.duration), ...cleanState(key) })).sort((a, b) => a.t - b.t);
+    .map(key => ({ t: bound(key.t, 0, result.duration), ...cleanState(key), ...cleanSpanEase(key) }))
+    .sort((a, b) => a.t - b.t);
   if (!keys.length) return { ...defaultCustomMotion(result.name), polish: result.polish };
   if (keys.length === 1) keys.push({ t: result.duration, ...copyState(keys[0]) });
   // 有限の時間内に収まるだけ中間を残し、両端の姿勢を必ず保つ。
-  const middle = keys.slice(1, -1).slice(0, Math.floor(result.duration / 0.01 + 1e-8) - 1);
+  const middle = keys.slice(1, -1).slice(0, Math.floor(result.duration / MIN_KEY_GAP + 1e-8) - 1);
   result.keys = [keys[0], ...middle, keys.at(-1)];
   result.keys[0].t = 0;
   result.keys.at(-1).t = result.duration;
   for (let i = 1; i < result.keys.length - 1; i++) {
-    const latest = result.duration - (result.keys.length - 1 - i) * 0.01;
-    result.keys[i].t = Math.round(bound(result.keys[i].t, result.keys[i - 1].t + 0.01, latest) * 1e9) / 1e9;
+    const latest = result.duration - (result.keys.length - 1 - i) * MIN_KEY_GAP;
+    result.keys[i].t = Math.round(bound(result.keys[i].t, result.keys[i - 1].t + MIN_KEY_GAP, latest) * 1e9) / 1e9;
   }
   return result;
 }
@@ -58,11 +88,13 @@ function interpolate(motion, time) {
   let index = 0;
   while (index < keys.length - 2 && t > keys[index + 1].t) index++;
   const a = keys[index];
-  const b = motion.loop && index + 1 === keys.length - 1 ? { ...keys[0], t: motion.duration } : keys[index + 1];
+  // ループの終端は先頭の姿勢に戻し、戻りの速さは保存された最後のキーから取る。
+  const closing = motion.loop && index + 1 === keys.length - 1;
+  const b = closing ? { ...keys[0], t: motion.duration } : keys[index + 1];
   if (t === a.t) return copyState(a);
   if (t === b.t) return copyState(b);
-  let alpha = (t - a.t) / (b.t - a.t);
-  if (motion.ease === 'ease') alpha = alpha * alpha * (3 - 2 * alpha);
+  const span = closing ? keys.at(-1) : a;
+  const alpha = easeProgress(span.ease ?? motion.ease, span.easeStrength, (t - a.t) / (b.t - a.t));
   const pose = {};
   for (const name of new Set([...Object.keys(a.pose), ...Object.keys(b.pose)])) {
     const from = a.pose[name] ?? [0, 0, 0], to = b.pose[name] ?? [0, 0, 0];
@@ -89,7 +121,7 @@ function checkIndex(motion, index, middleOnly = false) {
 export function addMiddleKey(motion, t) {
   const result = normalizeCustomMotion(motion);
   if (!Number.isFinite(t) || t <= 0.02 || t >= result.duration - 0.02 ||
-      result.keys.some(key => Math.abs(key.t - t) < 0.01 - 1e-9)) {
+      result.keys.some(key => Math.abs(key.t - t) < MIN_KEY_GAP - 1e-9)) {
     throw new Error('中間は最初・最後から0.02秒より離し、ほかのキーから0.01秒以上離してください');
   }
   result.keys.push({ t, ...interpolate(result, t) });
@@ -106,13 +138,41 @@ export function moveKey(motion, index, t) {
   const result = normalizeCustomMotion(motion);
   checkIndex(result, index, true);
   if (!Number.isFinite(t)) throw new Error('時刻は有限の数にしてください');
-  result.keys[index].t = bound(t, result.keys[index - 1].t + 0.01, result.keys[index + 1].t - 0.01);
+  result.keys[index].t = bound(t, result.keys[index - 1].t + MIN_KEY_GAP, result.keys[index + 1].t - MIN_KEY_GAP);
   return result;
+}
+export function setSpanDuration(motion, index, seconds, { shiftLater = true } = {}) {
+  const result = normalizeCustomMotion(motion);
+  const { keys } = result;
+  if (!Number.isInteger(index) || index < 0 || index >= keys.length - 1) {
+    return { motion, error: '帯が見つかりません' };
+  }
+  if (!Number.isFinite(seconds) || seconds < MIN_KEY_GAP) {
+    return { motion, error: '帯は0.01秒以上の有限の長さにしてください' };
+  }
+  const right = keys[index + 1], next = keys[index + 2];
+  const time = keys[index].t + seconds;
+  const delta = time - right.t;
+  const duration = !next ? time : shiftLater ? time + (result.duration - right.t) : result.duration;
+  const rounding = Number.EPSILON * MAX_DURATION;
+  if (duration > MAX_DURATION + rounding || duration < MIN_DURATION - rounding) {
+    return { motion, error: '動き全体の長さは0.2秒以上10秒以下にしてください' };
+  }
+  if (!shiftLater && next && time > next.t - MIN_KEY_GAP + rounding) {
+    return { motion, error: '次のキーから0.01秒以上離してください' };
+  }
+  right.t = time;
+  if (shiftLater) {
+    for (let i = index + 2; i < keys.length - 1; i++) keys[i].t += delta;
+  }
+  result.duration = bound(duration, MIN_DURATION, MAX_DURATION);
+  keys.at(-1).t = result.duration;
+  return { motion: result };
 }
 export function setKeyState(motion, index, state) {
   const result = normalizeCustomMotion(motion);
   checkIndex(result, index);
-  result.keys[index] = { t: result.keys[index].t, ...cleanState(state) };
+  Object.assign(result.keys[index], cleanState(state));
   return result;
 }
 
