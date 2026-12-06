@@ -62,10 +62,44 @@ export function createChestBendControls(getRig, onChange) {
 }
 
 /** 操作と表示だけを担当し、姿勢・可動範囲・補間は共通の計算部品に任せる。 */
+function captureShelfThumbnail(canvas, renderView) {
+  if (!renderView || !canvas?.width || !canvas.height) return null;
+  try {
+    const thumbnail = node('canvas');
+    thumbnail.width = thumbnail.height = 96;
+    const context = thumbnail.getContext('2d');
+    if (!context) return null;
+    const scale = 96 / Math.max(canvas.width, canvas.height);
+    const width = canvas.width * scale, height = canvas.height * scale;
+    // WebGL の描画バッファが消える前に、同じ処理の中で描いて写す。
+    renderView();
+    context.fillStyle = '#e1e5e6';
+    context.fillRect(0, 0, 96, 96);
+    context.drawImage(canvas, (96 - width) / 2, (96 - height) / 2, width, height);
+    return thumbnail.toDataURL('image/jpeg', 0.82);
+  } catch { return null; }
+}
+
+export function saveViewerShelfPose(state, controls, renderView) {
+  try {
+    const shelf = parsePoseShelf(localStorage.getItem(POSE_SHELF_KEY));
+    if (shelf.length >= POSE_SHELF_LIMIT) {
+      return { message: `ポーズの棚は${POSE_SHELF_LIMIT}個までです。空きを作ってから追加してください。` };
+    }
+    const next = addShelfPose(shelf, state, { thumbnail: captureShelfThumbnail(controls?.domElement, renderView) });
+    if (next !== shelf) {
+      localStorage.setItem(POSE_SHELF_KEY, JSON.stringify(next));
+      return { shelf: next, message: `${next.at(-1).name} を棚に入れました` };
+    }
+  } catch { /* ストレージが使えない場合も画面に知らせる。 */ }
+  return { message: 'ポーズの棚を保存できませんでした。' };
+}
+
 export function createMakePanel({
   panel, viewer, camera, controls, getState, getBody, getRig = () => null,
   onPose, onChange, onChestBend = () => {}, preview, guard, prepareMotion = motion => motion,
-  getLimits = () => undefined, renderView,
+  getLimits = () => undefined, renderView, drivesViewer = () => true, onTimelineUse = () => {},
+  preserveShelfPreview = () => false, shelfOnly = () => false, viewerJointVisibility,
 }) {
   panel.classList.add('make-panel');
   const hasOverlay = !!viewer && !!camera;
@@ -80,8 +114,11 @@ export function createMakePanel({
   let rangeTask = null, rangeTimer = null, rangeReady = true;
   let menuOpen = false, settingsOpen = false, polishOpen = false, viewingTime = null;
   let playback = null;
+  const timelineHome = node('div');
+  let timelineHost = null;
   let showJoints = true, showFingerJoints = true;
   let shelf = [], shelfOpen = false, shelfSelection = null, shelfPreview = null, restoreShelfBody = null;
+  let poseShelf;
   try { showJoints = localStorage.getItem('moju.mobile.showJoints') !== 'false'; } catch {}
   try { showFingerJoints = localStorage.getItem('moju.make.showFingerJoints') !== 'false'; } catch {}
   try {
@@ -89,7 +126,7 @@ export function createMakePanel({
     shelfOpen = localStorage.getItem(shelfOpenKey) === 'true';
   } catch {}
   const histories = new Map();
-  const motion = () => getState().custom.find(item => item.name === selectedName);
+  const motion = () => shelfOnly() ? null : getState().custom.find(item => item.name === selectedName);
   const history = () => {
     if (!histories.has(selectedName)) histories.set(selectedName, []);
     return histories.get(selectedName);
@@ -137,12 +174,13 @@ export function createMakePanel({
     clearShelfPreview();
     if (!active) return;
     if (!motion()) { restoreView(); onPose(null, null); return; }
-    displayPose(cursorPose(), cursorTime());
+    if (drivesViewer()) displayPose(cursorPose(), cursorTime());
     timeline.update({ reveal });
     if (previousPoseButton) previousPoseButton.disabled = !previousKey();
   }
   function seek(value, reveal = true, updateRange = true) {
     if (!active || !motion() || !Number.isFinite(value)) return;
+    onTimelineUse();
     pausePlayback(false);
     if (gesture || pendingValue !== null) finishGesture();
     viewingTime = Math.max(0, Math.min(motion().duration, value));
@@ -167,6 +205,7 @@ export function createMakePanel({
   }
   function playTimeline() {
     if (playback || !active || !motion()) return;
+    onTimelineUse();
     finishGesture();
     cancelRangeTask();
     const { duration, loop } = motion();
@@ -202,6 +241,7 @@ export function createMakePanel({
     keyIndex = Math.min(keyIndex, next.keys.length - 1);
   }
   function edit(next, index = keyIndex, { preserveCursor = false } = {}) {
+    onTimelineUse();
     pausePlayback(false);
     finishGesture();
     pushUndo();
@@ -240,13 +280,13 @@ export function createMakePanel({
     return true;
   }
   function beginViewerEdit() {
-    if (!active || !motion()) return null;
+    if (!active || !drivesViewer() || !motion()) return null;
     pausePlayback();
     finishGesture();
     showCursor();
     const current = motion(), time = cursorTime();
     return changes => {
-      if (active && motion() === current && cursorTime() === time) editJoints(changes);
+      if (active && drivesViewer() && motion() === current && cursorTime() === time) editJoints(changes);
     };
   }
   function moveTimelineKey(index, time) {
@@ -414,16 +454,20 @@ export function createMakePanel({
   }
   function controlsChanged() { pausePlayback(false); showCursor(); render(); }
   function selectKey(index) {
+    onTimelineUse();
     pausePlayback(false);
     finishGesture(); keyIndex = index; showPose(); render();
     timeline.update({ reveal: true });
   }
-  function selectJoint(name) {
+  function selectJoint(name, fromViewer = false) {
     const finger = fingerJoints.some(item => item.name === name);
     if (!finger && !bodyJoints.some(item => item.name === name)) return;
+    if (fromViewer && joint === name) return;
     finishGesture(); joint = name; mode = finger ? 'angle' : bodyMode; upper = 0;
     if (closeUp && closeUp.limb !== selectedLimb()) restoreView();
-    controlsChanged(); updateOverlay();
+    if (fromViewer) render();
+    else controlsChanged();
+    updateOverlay();
   }
   function renderNameForm(parent) {
     if (!formMode) return;
@@ -452,6 +496,7 @@ export function createMakePanel({
           const created = defaultCustomMotion(selectedName); created.label = labelText;
           state.custom.push(created);
           state.included.push(`u/${selectedName}`);
+          onTimelineUse();
         } else {
           pushUndo(); replaceMotion({ ...motion(), label: labelText });
         }
@@ -467,24 +512,7 @@ export function createMakePanel({
       !body || Object.hasOwn(body.bones, name) || Object.hasOwn(body.extraBones ?? {}, name)));
     return { pose: clampPose(pose, getLimits()), hips: [...state.hips] };
   }
-  function captureShelfThumbnail() {
-    const source = controls?.domElement;
-    if (!renderView || !source?.width || !source.height) return null;
-    try {
-      const thumbnail = node('canvas');
-      thumbnail.width = thumbnail.height = 96;
-      const context = thumbnail.getContext('2d');
-      if (!context) return null;
-      const scale = 96 / Math.max(source.width, source.height);
-      const width = source.width * scale, height = source.height * scale;
-      // WebGL の描画バッファが消える前に、同じ処理の中で描いて写す。
-      renderView();
-      context.fillStyle = '#e1e5e6';
-      context.fillRect(0, 0, 96, 96);
-      context.drawImage(source, (96 - width) / 2, (96 - height) / 2, width, height);
-      return thumbnail.toDataURL('image/jpeg', 0.82);
-    } catch { return null; }
-  }
+  const shelfThumbnail = () => captureShelfThumbnail(controls?.domElement, renderView);
   function viewShelfOnBody(state) {
     const body = getBody(), currentSession = ensureSession();
     currentSession.apply(state);
@@ -521,11 +549,13 @@ export function createMakePanel({
     finishGesture();
     clearShelfPreview();
     state = boundedShelfState(state);
-    if (motion()) displayPose(state, cursorTime());
+    if (motion() && drivesViewer()) displayPose(state, cursorTime());
     else restoreShelfBody = viewShelfOnBody(state);
     shelfPreview = new AbortController();
     for (const type of ['pointerdown', 'click', 'keydown', 'wheel', 'focusin', 'input', 'change']) {
-      document.addEventListener(type, restoreKey, { capture: true, passive: true, signal: shelfPreview.signal });
+      document.addEventListener(type, event => {
+        if (!preserveShelfPreview(event)) restoreKey();
+      }, { capture: true, passive: true, signal: shelfPreview.signal });
     }
   }
   function renderShelf() {
@@ -645,7 +675,7 @@ export function createMakePanel({
           const restore = motion() ? showCursor : viewShelfOnBody(state);
           try {
             if (motion()) displayPose(state, cursorTime());
-            mirrored.thumbnail = captureShelfThumbnail();
+            mirrored.thumbnail = shelfThumbnail();
           } finally { restore(); }
         }
         if (save(next)) { shelfSelection = mirrored.id; update(true); }
@@ -666,6 +696,12 @@ export function createMakePanel({
     update();
     return {
       details,
+      showAdded(next) {
+        shelf = next;
+        shelfSelection = shelf.at(-1).id;
+        status.textContent = '';
+        update();
+      },
       addCurrentPose() {
         details.open = true;
         rememberOpen();
@@ -673,7 +709,7 @@ export function createMakePanel({
         pausePlayback();
         finishGesture();
         showCursor();
-        const next = addShelfPose(shelf, cursorPose(), { thumbnail: captureShelfThumbnail() });
+        const next = addShelfPose(shelf, cursorPose(), { thumbnail: shelfThumbnail() });
         if (next !== shelf && save(next)) {
           shelfSelection = shelf.at(-1).id;
           update();
@@ -686,6 +722,12 @@ export function createMakePanel({
     panel.replaceChildren(node('h2', '作る', 'make-visually-hidden'));
     rangeInput = null;
     previousPoseButton = null;
+    if (shelfOnly()) {
+      timeline.element.remove();
+      poseShelf = renderShelf();
+      panel.append(poseShelf.details);
+      return;
+    }
     const current = motion();
     const main = panel.closest('main');
     if (hasOverlay && main) main.dataset.makeMiddle = String(!!current && keyIndex > 0 && keyIndex < current.keys.length - 1);
@@ -697,6 +739,7 @@ export function createMakePanel({
           pausePlayback(false);
           finishGesture();
           selectedName = name; keyIndex = 0; formMode = null; menuOpen = false;
+          onTimelineUse();
           showPose(); render();
         }, 'make-motion');
       const more = button(motionRow, '…', () => { menuOpen = !menuOpen; render(); });
@@ -732,10 +775,12 @@ export function createMakePanel({
       });
       first.append(chest.element);
     }
-    const poseShelf = renderShelf();
-    if (!current) { panel.append(poseShelf.details); return; }
+    poseShelf = renderShelf();
+    if (!current) { timeline.element.remove(); panel.append(poseShelf.details); return; }
 
-    panel.append(timeline.element);
+    panel.append(timelineHome);
+    const timelineParent = timelineHost ?? timelineHome;
+    if (timeline.element.parentElement !== timelineParent) timelineParent.append(timeline.element);
     timeline.restoreScroll();
     timeline.update();
 
@@ -743,16 +788,26 @@ export function createMakePanel({
     const finger = selectedFinger();
     const heading = node('div', undefined, 'make-pose-heading');
     heading.append(pose.firstChild); pose.append(heading);
-    if (hasOverlay) check(heading, fingerJoints.length ? '体の関節の丸を出す' : '関節の丸を出す', showJoints, value => {
-      showJoints = value;
-      try { localStorage.setItem('moju.mobile.showJoints', String(value)); } catch {}
-      updateOverlay();
-    });
-    if (hasOverlay && fingerJoints.length) check(pose, '指の玉を出す', showFingerJoints, value => {
-      showFingerJoints = value;
-      try { localStorage.setItem('moju.make.showFingerJoints', String(value)); } catch {}
-      updateOverlay();
-    });
+    const showBodyLabel = fingerJoints.length ? '体の関節の丸を出す' : '関節の丸を出す';
+    if (viewerJointVisibility) {
+      const showBalls = (parent, label, input) => check(parent, label, input.checked, value => {
+        input.checked = value;
+        input.dispatchEvent(new Event('change'));
+      });
+      showBalls(heading, showBodyLabel, viewerJointVisibility.body);
+      if (fingerJoints.length) showBalls(pose, '指の玉を出す', viewerJointVisibility.fingers);
+    } else if (hasOverlay) {
+      check(heading, showBodyLabel, showJoints, value => {
+        showJoints = value;
+        try { localStorage.setItem('moju.mobile.showJoints', String(value)); } catch {}
+        updateOverlay();
+      });
+      if (fingerJoints.length) check(pose, '指の玉を出す', showFingerJoints, value => {
+        showFingerJoints = value;
+        try { localStorage.setItem('moju.make.showFingerJoints', String(value)); } catch {}
+        updateOverlay();
+      });
+    }
     pose.addEventListener('pointerdown', () => pausePlayback(), true);
     pose.addEventListener('focusin', () => pausePlayback());
     const row1 = node('div', undefined, 'make-pose-row'); pose.append(row1);
@@ -1106,6 +1161,25 @@ export function createMakePanel({
       updateOverlay();
     },
     refresh,
+    showCursor,
+    hasMotion: () => !!motion(),
+    pausePlayback,
+    setTimelineHost(host) {
+      if (timelineHost === host) return;
+      timelineHost = host;
+      if (!motion()) return;
+      (host ?? timelineHome).append(timeline.element);
+      timeline.restoreScroll();
+      timeline.update();
+    },
+    saveViewerPose(state) {
+      const result = saveViewerShelfPose(state, controls, renderView);
+      if (result.shelf) {
+        if (poseShelf) poseShelf.showAdded(result.shelf);
+        else shelf = result.shelf;
+      }
+      return result.message;
+    },
     updateOverlay,
     isFocused: () => !!closeUp,
     select: selectJoint,
