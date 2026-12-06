@@ -169,3 +169,20 @@
 .make-joint-dot { position: absolute; width: 28px; height: 28px; min-height: 28px; padding: 0; border: 0; background: transparent; border-radius: 50%; transform: translate(-50%, -50%); pointer-events: auto; touch-action: manipulation; }
 .make-joint-dot::after { content: ''; display: block; width: 12px; height: 12px; margin: auto; border: 1px solid var(--make-dot-border, #275e4bb3); border-radius: 50%; background: transparent; }
 .make-joint-dot[aria-pressed="true"]::after { width: 16px; height: 16px; background: var(--make-dot-selected, #ed8428); border-color: var(--make-dot-selected-border, #9b4b13); }
+
+/* 新しく動きを作る小さな窓 */
+.make-dialog-backdrop {
+  position: fixed; inset: 0; z-index: 2000; display: grid; place-items: center;
+  background: rgba(0, 0, 0, 0.45); padding: 16px;
+}
+.make-panel .make-dialog {
+  display: grid; gap: 0.5rem; width: min(360px, 100%); max-height: calc(100vh - 32px); overflow: auto;
+  padding: 1rem 1.1rem; border-radius: 10px; border: 1px solid rgba(255, 255, 255, 0.15);
+  background: var(--make-control, #fffefa); color: var(--make-text, inherit); box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+}
+.make-dialog h3 { margin: 0 0 0.25rem; font-size: 1.05rem; }
+.make-dialog input, .make-dialog select { width: 100%; box-sizing: border-box; }
+.make-dialog-reference { display: grid; gap: 0.35rem; }
+.make-dialog-reference[hidden] { display: none; }
+.make-dialog .make-actions { display: flex; gap: 0.5rem; justify-content: flex-end; margin-top: 0.25rem; }
+.make-new-big { min-height: 56px; font-size: 1.05rem; }

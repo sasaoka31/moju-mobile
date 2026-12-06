@@ -105,7 +105,7 @@ export function createMakePanel({
   const hasOverlay = !!viewer && !!camera;
   let active = false, selectedName = null, keyIndex = 0, joint = 'Hips';
   let mode = 'position', bodyMode = mode, axis = 'x', chain = 'auto', pinFeet = true, upper = 0;
-  let session = null, bodyKey = null, formMode = null;
+  let session = null, bodyKey = null, formMode = null, bodySettingsOpen = false;
   let fingerRig = null, fingerJoints = [], fingerDots = [];
   let bodyJoints = POSE_JOINTS, jointLines = [];
   let closeUp = null;
@@ -469,8 +469,94 @@ export function createMakePanel({
     else controlsChanged();
     updateOverlay();
   }
+  // 新しく動きを作るときは、小さな窓で名前と参考にする動き(なくてもよい)だけを聞く。
+  function renderNewDialog() {
+    const state = getState();
+    let number = 1;
+    while (state.custom.some(item => item.label === `動き ${number}`)) number++;
+    const fallbackLabel = `動き ${number}`;
+    const backdrop = node('div', undefined, 'make-dialog-backdrop');
+    const form = node('form', undefined, 'make-dialog');
+    form.setAttribute('role', 'dialog');
+    form.setAttribute('aria-modal', 'true');
+    form.setAttribute('aria-labelledby', 'make-dialog-title');
+    const title = node('h3', '新しく動きを作る'); title.id = 'make-dialog-title';
+    const nameLabel = node('label', '動きの名前'); nameLabel.htmlFor = 'make-name';
+    const input = node('input');
+    Object.assign(input, { id: 'make-name', type: 'text', maxLength: 80, value: fallbackLabel });
+    const refLabel = node('label', '参考にする動き(なくてもよい)'); refLabel.htmlFor = 'make-reference';
+    const reference = node('select'); reference.id = 'make-reference';
+    reference.append(new Option('なし(気をつけから始める)', ''));
+    for (const item of state.custom) reference.append(new Option(item.label, item.name));
+    const refFields = node('div', undefined, 'make-dialog-reference');
+    const durationLabel = node('label', '長さ(秒)'); durationLabel.htmlFor = 'make-reference-duration';
+    const duration = node('input');
+    Object.assign(duration, { id: 'make-reference-duration', type: 'number', min: '0.2', max: '10', step: '0.1' });
+    const countLabel = node('label', 'コマの数(取り出す数)'); countLabel.htmlFor = 'make-reference-keys';
+    const count = node('input');
+    Object.assign(count, { id: 'make-reference-keys', type: 'number', min: '2', max: '30', step: '1' });
+    refFields.append(durationLabel, duration, countLabel, count,
+      node('small', '参考の動きから、同じ間をあけて姿勢を取り出し、コマにします'));
+    const syncReference = () => {
+      const ref = state.custom.find(item => item.name === reference.value);
+      refFields.hidden = !ref;
+      if (!ref) return;
+      duration.value = ref.duration;
+      count.value = Math.max(2, Math.min(30, ref.keys.length > 2 ? ref.keys.length : 5));
+    };
+    reference.addEventListener('change', syncReference);
+    syncReference();
+    const actions = node('div', undefined, 'make-actions');
+    const submit = node('button', '編集を始める', 'make-primary'); submit.type = 'submit';
+    actions.append(submit);
+    const close = () => { formMode = null; render(); };
+    button(actions, 'やめる', close);
+    form.append(title, nameLabel, input, refLabel, reference, refFields, actions);
+    backdrop.append(form);
+    // 欄の先頭に置く(画面では真ん中に浮かぶ)。
+    panel.insertBefore(backdrop, panel.children[1] ?? null);
+    backdrop.addEventListener('keydown', event => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+    });
+    backdrop.addEventListener('pointerdown', event => { if (event.target === backdrop) close(); });
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      guard(() => {
+        if (state.custom.length >= 50) return;
+        const labelText = input.value.trim() || fallbackLabel;
+        pausePlayback(false);
+        finishGesture();
+        let id = 1;
+        while (state.custom.some(item => item.name === `motion${id}`)) id++;
+        selectedName = `motion${id}`; keyIndex = 0;
+        const ref = state.custom.find(item => item.name === reference.value);
+        let created;
+        if (ref) {
+          const length = Math.max(0.2, Math.min(10, Number.isFinite(duration.valueAsNumber) ? duration.valueAsNumber : ref.duration));
+          const keys = Math.max(2, Math.min(30, Math.round(Number.isFinite(count.valueAsNumber) ? count.valueAsNumber : 5)));
+          created = normalizeCustomMotion({ name: selectedName, label: labelText, duration: length, loop: false,
+            ease: ref.ease, polish: ref.polish,
+            keys: Array.from({ length: keys }, (_, i) => ({
+              t: length * i / (keys - 1), ...stateAt(ref, ref.duration * i / (keys - 1)) })) });
+        } else {
+          created = defaultCustomMotion(selectedName); created.label = labelText;
+        }
+        state.custom.push(created);
+        state.included.push(`u/${selectedName}`);
+        onTimelineUse();
+        formMode = null; notify(true); showPose(); render();
+      });
+    });
+    input.focus();
+    input.select();
+  }
+
   function renderNameForm(parent) {
     if (!formMode) return;
+    if (formMode === 'new') { renderNewDialog(); return; }
     const form = node('form');
     const label = node('label', '動きの名前'); label.htmlFor = 'make-name';
     const input = node('input');
@@ -748,10 +834,11 @@ export function createMakePanel({
     }
     const menu = node('div', undefined, 'make-actions make-motion-menu'); menu.id = 'make-motion-menu';
     menu.hidden = !!current && !menuOpen; first.append(menu);
-    const create = button(menu, '新しく作る', () => { formMode = 'new'; menuOpen = false; render(); });
-    create.className = 'make-new make-primary'; create.disabled = getState().custom.length >= 50;
+    const create = button(menu, current ? '新しく作る' : '新しく動きを作る', () => { formMode = 'new'; menuOpen = false; render(); });
+    create.className = current ? 'make-new make-primary' : 'make-new make-primary make-new-big';
+    create.disabled = getState().custom.length >= 50;
     if (create.disabled) first.append(node('p', '作れる動きは50個までです。'));
-    if (!current) first.append(node('p', '最初と最後のポーズを作ると、その間を自動でつないで動きにします。中間のポーズも足せます'));
+    if (!current) first.append(node('p', '名前と、参考にする動き(なくてもよい)を選んで始めます。最初と最後のポーズの間は自動でつながり、中間のポーズも足せます'));
     if (current) {
       button(menu, '名前を変える', () => { formMode = 'rename'; menuOpen = false; render(); });
       button(menu, 'この動きを消す', () => {
@@ -768,15 +855,24 @@ export function createMakePanel({
       });
     }
     renderNameForm(first);
+    // 胸のやわらかさは、欄のいちばん下の閉じられる「体の設定」へ(働きは同じ)。
+    let bodySettings = null;
     if (getRig()?.chestBend) {
       const chest = createChestBendControls(getRig, () => {
         getBody()?.syncChestBend?.();
         onChestBend();
       });
-      first.append(chest.element);
+      bodySettings = node('details', undefined, 'make-settings make-body-settings');
+      bodySettings.open = bodySettingsOpen;
+      bodySettings.append(node('summary', '体の設定'), chest.element);
+      bodySettings.addEventListener('toggle', () => { bodySettingsOpen = bodySettings.open; });
     }
     poseShelf = renderShelf();
-    if (!current) { timeline.element.remove(); panel.append(poseShelf.details); return; }
+    if (!current) {
+      timeline.element.remove(); panel.append(poseShelf.details);
+      if (bodySettings) panel.append(bodySettings);
+      return;
+    }
 
     panel.append(timelineHome);
     const timelineParent = timelineHost ?? timelineHome;
@@ -947,6 +1043,7 @@ export function createMakePanel({
     const polishActions = node('div', undefined, 'make-actions'); polish.append(polishActions);
     button(polishActions, 'おすすめの強さにする', () => edit({ ...motion(), polish: normalizePolish(RECOMMENDED_POLISH) }));
     button(polishActions, '全部 0 に戻す', () => edit({ ...motion(), polish: normalizePolish(DEFAULT_POLISH) }));
+    if (bodySettings) panel.append(bodySettings);
     refreshRange();
   }
 
