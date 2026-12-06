@@ -8,7 +8,7 @@ import { clampPose, LIMIT_INFO } from './joint_limits.mjs';
 import { DEFAULT_CHEST_BEND } from './import_body.mjs';
 import { updateHelpers } from './skin.mjs';
 import { POSE_SHELF_KEY, POSE_SHELF_LIMIT, POSE_SHELF_NAME_LIMIT, parsePoseShelf,
-  addShelfPose, renameShelfPose, removeShelfPose, moveShelfPose, mirrorShelfPose } from './pose_shelf.mjs';
+  addShelfPose, renameShelfPose, removeShelfPose, moveShelfPose, mirrorShelfPose, flipShelfPose } from './pose_shelf.mjs';
 
 const copy = value => JSON.parse(JSON.stringify(value));
 const standing = () => ({ pose: {}, hips: [0, 0, 0] });
@@ -312,9 +312,10 @@ export function createMakePanel({
     if (target.motion === current) selectKey(target.index);
     else edit(target.motion, target.index);
   }
-  function insertShelfPose(id, time) {
+  function insertShelfPose(id, time, mirror = false) {
     const item = shelf.find(item => item.id === id);
-    if (item) editPose(() => boundedShelfState(item.state), time);
+    // mirror なら、棚の品は変えずに左右を入れ替えた姿勢を入れる。
+    if (item) editPose(() => boundedShelfState(mirror ? mirrorState(item.state) : item.state), time);
   }
   const timeline = createTimeline({
     getMotion: motion, getTime: cursorTime, getSelection: cursorKey, guard,
@@ -748,6 +749,9 @@ export function createMakePanel({
       for (const label of ['このコマに当てる', '再生位置に差し込む']) {
         button(actions, label, () => insertShelfPose(item.id, cursorTime())).disabled = !motion();
       }
+      {
+        button(actions, '反転して差し込む', () => insertShelfPose(item.id, cursorTime(), true)).disabled = !motion();
+      }
       button(actions, '見る', () => viewShelfPose(item.state)).disabled = !getBody();
       button(actions, '名前を変える', () => rename(item));
       button(actions, '左右を入れ替えて棚に入れる', () => {
@@ -765,6 +769,22 @@ export function createMakePanel({
           } finally { restore(); }
         }
         if (save(next)) { shelfSelection = mirrored.id; update(true); }
+      });
+      button(actions, '左右反転', () => {
+        const next = flipShelfPose(shelf, item.id);
+        const flipped = next.find(entry => entry.id === item.id);
+        if (!flipped) return;
+        if (active && getBody()) {
+          pausePlayback();
+          finishGesture();
+          const state = boundedShelfState(flipped.state);
+          const restore = motion() ? showCursor : viewShelfOnBody(state);
+          try {
+            if (motion()) displayPose(state, cursorTime());
+            flipped.thumbnail = shelfThumbnail();
+          } finally { restore(); }
+        }
+        if (save(next)) { shelfSelection = item.id; update(true); }
       });
       button(actions, '消す', () => {
         if (!window.confirm(`「${item.name}」を消しますか？`)) return;

@@ -89,3 +89,15 @@ export function mirrorShelfPose(shelf, id) {
     name: item.name.slice(0, POSE_SHELF_NAME_LIMIT - suffix.length) + suffix,
   });
 }
+
+const MIRROR_SUFFIX = '（左右反転）';
+
+/** 棚の品をその場で左右反転する(数は増やさない)。名前の（左右反転）は付け外しし、小さな絵は撮り直すまで消す。 */
+export function flipShelfPose(shelf, id) {
+  const item = shelf.find(entry => entry.id === id);
+  if (!item) return shelf;
+  const name = item.name.endsWith(MIRROR_SUFFIX) ? item.name.slice(0, -MIRROR_SUFFIX.length).trim()
+    : item.name.slice(0, POSE_SHELF_NAME_LIMIT - MIRROR_SUFFIX.length) + MIRROR_SUFFIX;
+  return shelf.map(entry => entry.id === id
+    ? { ...entry, name: name || entry.name, state: mirrorState(entry.state), thumbnail: null } : entry);
+}
