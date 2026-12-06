@@ -1,14 +1,18 @@
 import { Box3, MathUtils, Vector3 } from 'three';
 import { POSE_JOINTS, POSE_AXES, createPoseSession, createRangeTask, angleRange,
   createMoveGesture, rotateJoint, upperJoint, mirrorState, jointPosition } from './pose_editor.mjs';
-import { defaultCustomMotion, normalizeCustomMotion, addMiddleKey, removeKey,
-  moveKey, setKeyState, stateAt } from './custom_motion.mjs';
+import { defaultCustomMotion, normalizeCustomMotion, setKeyState, stateAt } from './custom_motion.mjs';
+import { boundedKeyTime, createTimeline, isMiddleKey, keyAtTime, poseKeyAt, SHELF_DRAG_TYPE } from './timeline.mjs';
 import { POLISH_INFO, DEFAULT_POLISH, RECOMMENDED_POLISH, normalizePolish } from './motion_polish.mjs';
-import { LIMIT_INFO } from './joint_limits.mjs';
+import { clampPose, LIMIT_INFO } from './joint_limits.mjs';
 import { DEFAULT_CHEST_BEND } from './import_body.mjs';
+import { updateHelpers } from './skin.mjs';
+import { POSE_SHELF_KEY, POSE_SHELF_LIMIT, POSE_SHELF_NAME_LIMIT, parsePoseShelf,
+  addShelfPose, renameShelfPose, removeShelfPose, moveShelfPose, mirrorShelfPose } from './pose_shelf.mjs';
 
 const copy = value => JSON.parse(JSON.stringify(value));
 const standing = () => ({ pose: {}, hips: [0, 0, 0] });
+const shelfOpenKey = 'moju.poseShelf.open';
 const limbJoint = name => /^(Left|Right)(Hand|Toes)$/.test(name) ? name
   : /^(Left|Right)Foot$/.test(name) ? name.replace(/Foot$/, 'Toes') : null;
 const node = (tag, text, className) => {
@@ -61,6 +65,7 @@ export function createChestBendControls(getRig, onChange) {
 export function createMakePanel({
   panel, viewer, camera, controls, getState, getBody, getRig = () => null,
   onPose, onChange, onChestBend = () => {}, preview, guard, prepareMotion = motion => motion,
+  getLimits = () => undefined, renderView,
 }) {
   panel.classList.add('make-panel');
   const hasOverlay = !!viewer && !!camera;
@@ -70,13 +75,19 @@ export function createMakePanel({
   let fingerRig = null, fingerJoints = [], fingerDots = [];
   let bodyJoints = POSE_JOINTS, jointLines = [];
   let closeUp = null;
-  let rangeInput, rangeOutput, rangeLimits, rangeHint, undoButton;
+  let rangeInput, rangeOutput, rangeLimits, rangeHint, undoButton, previousPoseButton;
   let gesture = null, pendingValue = null, frame = null;
   let rangeTask = null, rangeTimer = null, rangeReady = true;
   let menuOpen = false, settingsOpen = false, polishOpen = false, viewingTime = null;
+  let playback = null;
   let showJoints = true, showFingerJoints = true;
+  let shelf = [], shelfOpen = false, shelfSelection = null, shelfPreview = null, restoreShelfBody = null;
   try { showJoints = localStorage.getItem('moju.mobile.showJoints') !== 'false'; } catch {}
   try { showFingerJoints = localStorage.getItem('moju.make.showFingerJoints') !== 'false'; } catch {}
+  try {
+    shelf = parsePoseShelf(localStorage.getItem(POSE_SHELF_KEY));
+    shelfOpen = localStorage.getItem(shelfOpenKey) === 'true';
+  } catch {}
   const histories = new Map();
   const motion = () => getState().custom.find(item => item.name === selectedName);
   const history = () => {
@@ -84,6 +95,11 @@ export function createMakePanel({
     return histories.get(selectedName);
   };
   const keyState = () => motion()?.keys[keyIndex];
+  const cursorTime = () => viewingTime ?? keyState()?.t ?? 0;
+  const cursorPose = () => viewingTime === null ? keyState() : { ...stateAt(motion(), viewingTime), t: viewingTime };
+  const cursorKey = () => !motion() ? -1 : viewingTime === null ? keyIndex : keyAtTime(motion(), viewingTime);
+  const previousKey = () => motion()?.keys.findLast(key => key.t < cursorTime() - 1e-9);
+  const snapshot = () => ({ motion: copy(motion()), keyIndex, viewingTime });
   const selectedFinger = () => fingerJoints.find(item => item.name === joint);
   const selectedLimb = () => selectedFinger()?.limb ?? limbJoint(joint);
   const waist = () => fingerRig?.poseJoints ? 'Spine' : 'Hips';
@@ -102,28 +118,80 @@ export function createMakePanel({
     }
     return session;
   }
-  function showPose() {
-    if (!active) return;
-    viewingTime = null;
-    if (!motion()) { restoreView(); onPose(null, null); return; }
-    ensureSession().apply(keyState());
-    onPose(session.body, motion(), keyState().t, keyState());
+  function displayPose(state, time) {
+    ensureSession().apply(state);
+    onPose(session.body, motion(), time, state);
   }
-  function seek(value) {
-    if (!active || !motion()) return;
+  function clearShelfPreview() {
+    shelfPreview?.abort();
+    shelfPreview = null;
+    const restore = restoreShelfBody;
+    restoreShelfBody = null;
+    restore?.();
+  }
+  function showPose() {
+    viewingTime = null;
+    showCursor();
+  }
+  function showCursor(reveal = false) {
+    clearShelfPreview();
+    if (!active) return;
+    if (!motion()) { restoreView(); onPose(null, null); return; }
+    displayPose(cursorPose(), cursorTime());
+    timeline.update({ reveal });
+    if (previousPoseButton) previousPoseButton.disabled = !previousKey();
+  }
+  function seek(value, reveal = true, updateRange = true) {
+    if (!active || !motion() || !Number.isFinite(value)) return;
+    pausePlayback(false);
     if (gesture || pendingValue !== null) finishGesture();
     viewingTime = Math.max(0, Math.min(motion().duration, value));
-    const state = stateAt(motion(), viewingTime);
-    ensureSession().apply(state);
-    onPose(session.body, motion(), viewingTime, state);
+    const index = cursorKey();
+    if (index >= 0) keyIndex = index;
+    showCursor(reveal);
+    if (updateRange) refreshRange();
+    else cancelRangeTask();
   }
   function restoreKey() {
-    if (viewingTime !== null) { showPose(); refreshRange(); }
+    if (shelfPreview && !motion()) { clearShelfPreview(); return; }
+    if (shelfPreview) { showCursor(); refreshRange(); }
+  }
+  function pausePlayback(refresh = true) {
+    if (!playback) return;
+    cancelAnimationFrame(playback.frame);
+    playback = null;
+    timeline.setPlaying(false);
+    const index = cursorKey();
+    if (index >= 0) keyIndex = index;
+    if (refresh) refreshRange();
+  }
+  function playTimeline() {
+    if (playback || !active || !motion()) return;
+    finishGesture();
+    cancelRangeTask();
+    const { duration, loop } = motion();
+    const start = cursorTime() >= duration ? 0 : cursorTime();
+    viewingTime = start;
+    const run = playback = { frame: null, started: performance.now() };
+    timeline.setPlaying(true);
+    showCursor();
+    function advance(now) {
+      if (playback !== run) return;
+      guard(() => {
+        if (playback !== run) return;
+        const time = start + Math.max(0, now - run.started) / 1000;
+        viewingTime = loop ? time % duration : Math.min(time, duration);
+        showCursor(true);
+        if (!loop && time >= duration) pausePlayback();
+        else run.frame = requestAnimationFrame(advance);
+      });
+    }
+    run.frame = requestAnimationFrame(advance);
   }
   function notify(catalog = false) { onChange(catalog); }
-  function pushUndo(snapshot = { motion: copy(motion()), keyIndex }) {
+  function pushUndo(previous = snapshot()) {
     const entries = history();
-    entries.push(snapshot);
+    entries.push(previous);
     if (entries.length > 20) entries.shift();
     if (undoButton) undoButton.disabled = false;
   }
@@ -134,12 +202,82 @@ export function createMakePanel({
     keyIndex = Math.min(keyIndex, next.keys.length - 1);
   }
   function edit(next, index = keyIndex) {
+    pausePlayback(false);
     finishGesture();
     pushUndo();
     replaceMotion(next);
     keyIndex = Math.min(index, motion().keys.length - 1);
     notify(); showPose(); render();
   }
+  function withPose(current, index, state) {
+    const keys = current.keys.slice();
+    keys[index] = setKeyState(current, index, state).keys[index];
+    return { ...current, keys };
+  }
+  function editPose(change, time = cursorTime()) {
+    pausePlayback(false);
+    finishGesture();
+    const current = motion();
+    const base = time === cursorTime() ? cursorPose() : stateAt(current, time);
+    const target = poseKeyAt(current, time, () => base);
+    edit(withPose(target.motion, target.index, change(base)), target.index);
+  }
+  function editJoints(changes) {
+    if (!active || !motion()) return false;
+    pausePlayback();
+    const base = cursorPose();
+    if (Object.entries(changes).some(([name, angles]) =>
+      angles.some((angle, axis) => Math.abs(angle - (base.pose[name]?.[axis] ?? 0)) > 1e-8))) {
+      editPose(state => ({ ...state, pose: { ...state.pose, ...changes } }));
+    }
+    return true;
+  }
+  function beginViewerEdit() {
+    if (!active || !motion()) return null;
+    pausePlayback();
+    finishGesture();
+    showCursor();
+    const current = motion(), time = cursorTime();
+    return changes => {
+      if (active && motion() === current && cursorTime() === time) editJoints(changes);
+    };
+  }
+  function moveTimelineKey(index, time) {
+    const current = motion();
+    const t = boundedKeyTime(current, index, time);
+    if (t === current.keys[index].t) { selectKey(index); return; }
+    const keys = current.keys.slice();
+    keys[index] = { ...keys[index], t };
+    edit({ ...current, keys }, index);
+    timeline.update({ reveal: true });
+  }
+  function deleteTimelineKey(index) {
+    const current = motion();
+    if (!isMiddleKey(current, index)) return;
+    edit({ ...current, keys: current.keys.filter((_, i) => i !== index) }, index - 1);
+    timeline.update({ reveal: true });
+  }
+  function addTimelineKey(time) {
+    pausePlayback(false);
+    finishGesture();
+    const current = motion();
+    const target = poseKeyAt(current, time, () => stateAt(current, time));
+    if (target.motion === current) selectKey(target.index);
+    else edit(target.motion, target.index);
+  }
+  function insertShelfPose(id, time) {
+    const item = shelf.find(item => item.id === id);
+    if (item) editPose(() => boundedShelfState(item.state), time);
+  }
+  const timeline = createTimeline({
+    getMotion: motion, getTime: cursorTime, getSelection: cursorKey, guard,
+    isActive: () => active && !!motion() && timeline.element.getClientRects().length > 0,
+    onSeek: (time, reveal = false, updateRange = true) => seek(time, reveal, updateRange), onSelect: selectKey,
+    onMove: moveTimelineKey, onAdd: addTimelineKey, onDelete: deleteTimelineKey,
+    onPaste: (time, pose) => editPose(() => pose, time), onShelfDrop: insertShelfPose,
+    onPlay: playTimeline, onPause: () => pausePlayback(),
+  });
+  timeline.setPlaying(false);
   function cancelRangeTask() {
     if (rangeTimer !== null) { clearTimeout(rangeTimer); rangeTimer = null; }
     rangeTask = null;
@@ -147,7 +285,7 @@ export function createMakePanel({
   function refreshRange() {
     cancelRangeTask();
     if (!rangeInput || !motion() || !active) return;
-    const currentSession = ensureSession(), state = keyState(), currentOptions = options();
+    const currentSession = ensureSession(), state = cursorPose(), currentOptions = options();
     const factor = mode === 'position' ? 100 : 1;
     const unit = mode === 'position' ? 'cm' : '度';
     const display = value => `${(value * factor).toFixed(1)} ${unit}`;
@@ -194,10 +332,13 @@ export function createMakePanel({
     const value = pendingValue;
     pendingValue = null;
     if (!gesture) {
+      pausePlayback(false);
       cancelRangeTask();
-      gesture = { motion: copy(motion()), keyIndex, options: options() };
+      const base = cursorPose();
+      const target = poseKeyAt(motion(), cursorTime(), () => base);
+      gesture = { previous: snapshot(), base, target, options: options() };
     }
-    const base = gesture.motion.keys[gesture.keyIndex];
+    const { base, target } = gesture;
     const currentSession = ensureSession();
     if (mode === 'position' && (!gesture.move || gesture.session !== currentSession)) {
       gesture.move = createMoveGesture(currentSession, base, gesture.options);
@@ -205,8 +346,12 @@ export function createMakePanel({
     }
     const result = mode === 'position' ? gesture.move.moveTo(value)
       : rotateJoint(currentSession, base, { ...gesture.options, value });
-    replaceMotion(setKeyState(motion(), keyIndex, result));
-    showPose();
+    if (JSON.stringify({ pose: base.pose, hips: base.hips }) !== JSON.stringify(result) || gesture.applied) {
+      keyIndex = target.index;
+      replaceMotion(withPose(target.motion, keyIndex, result));
+      gesture.applied = true;
+    }
+    if (gesture.applied) showPose();
     const actual = mode === 'position' ? jointPosition(session, result, joint)[['x', 'y', 'z'].indexOf(axis)]
       : result.pose[targetJoint()]?.[['x', 'y', 'z'].indexOf(axis)] ?? 0;
     rangeOutput.value = `${(actual * (mode === 'position' ? 100 : 1)).toFixed(1)} ${mode === 'position' ? 'cm' : '度'}`;
@@ -216,8 +361,8 @@ export function createMakePanel({
     if (frame !== null) { cancelAnimationFrame(frame); frame = null; }
     applyPending();
     if (!gesture) return;
-    if (JSON.stringify(gesture.motion) !== JSON.stringify(motion())) {
-      pushUndo({ motion: gesture.motion, keyIndex: gesture.keyIndex });
+    if (JSON.stringify(gesture.previous.motion) !== JSON.stringify(motion())) {
+      pushUndo(gesture.previous);
       notify();
     }
     gesture = null;
@@ -259,10 +404,11 @@ export function createMakePanel({
     const result = node('section', undefined, 'make-section');
     result.append(node('h3', title)); panel.append(result); return result;
   }
-  function controlsChanged() { showPose(); render(); }
+  function controlsChanged() { pausePlayback(false); showCursor(); render(); }
   function selectKey(index) {
+    pausePlayback(false);
     finishGesture(); keyIndex = index; showPose(); render();
-    panel.parentElement.scrollTop = 0;
+    timeline.update({ reveal: true });
   }
   function selectJoint(name) {
     const finger = fingerJoints.some(item => item.name === name);
@@ -287,6 +433,7 @@ export function createMakePanel({
       guard(() => {
         const labelText = input.value.trim();
         if (!labelText) { input.setCustomValidity('動きの名前を入れてください'); input.reportValidity(); return; }
+        pausePlayback(false);
         finishGesture();
         if (formMode === 'new') {
           const state = getState();
@@ -306,10 +453,231 @@ export function createMakePanel({
     input.addEventListener('input', () => input.setCustomValidity(''));
     input.focus();
   }
+  function boundedShelfState(state) {
+    const body = getBody();
+    const pose = Object.fromEntries(Object.entries(state.pose).filter(([name]) =>
+      !body || Object.hasOwn(body.bones, name) || Object.hasOwn(body.extraBones ?? {}, name)));
+    return { pose: clampPose(pose, getLimits()), hips: [...state.hips] };
+  }
+  function captureShelfThumbnail() {
+    const source = controls?.domElement;
+    if (!renderView || !source?.width || !source.height) return null;
+    try {
+      const thumbnail = node('canvas');
+      thumbnail.width = thumbnail.height = 96;
+      const context = thumbnail.getContext('2d');
+      if (!context) return null;
+      const scale = 96 / Math.max(source.width, source.height);
+      const width = source.width * scale, height = source.height * scale;
+      // WebGL の描画バッファが消える前に、同じ処理の中で描いて写す。
+      renderView();
+      context.fillStyle = '#e1e5e6';
+      context.fillRect(0, 0, 96, 96);
+      context.drawImage(source, (96 - width) / 2, (96 - height) / 2, width, height);
+      return thumbnail.toDataURL('image/jpeg', 0.82);
+    } catch { return null; }
+  }
+  function viewShelfOnBody(state) {
+    const body = getBody(), currentSession = ensureSession();
+    currentSession.apply(state);
+    const source = { ...currentSession.body.bones, ...currentSession.body.extraBones };
+    const bones = { ...body.bones, ...body.extraBones };
+    const originals = Object.entries(bones).filter(([name]) => Object.hasOwn(source, name))
+      .map(([name, bone]) => ({ name, bone, position: bone.position.clone(), quaternion: bone.quaternion.clone() }));
+    function renderBody() {
+      updateHelpers(body);
+      body.syncChestBend?.();
+      body.group.updateMatrixWorld(true);
+      renderView?.();
+      updateOverlay();
+    }
+    function restore() {
+      if (getBody() !== body) return;
+      for (const { bone, position, quaternion } of originals) {
+        bone.position.copy(position);
+        bone.quaternion.copy(quaternion);
+      }
+      renderBody();
+    }
+    try {
+      for (const { name, bone } of originals) {
+        bone.position.copy(source[name].position);
+        bone.quaternion.copy(source[name].quaternion);
+      }
+      renderBody();
+      return restore;
+    } catch (error) { restore(); throw error; }
+  }
+  function viewShelfPose(state) {
+    pausePlayback();
+    finishGesture();
+    clearShelfPreview();
+    state = boundedShelfState(state);
+    if (motion()) displayPose(state, cursorTime());
+    else restoreShelfBody = viewShelfOnBody(state);
+    shelfPreview = new AbortController();
+    for (const type of ['pointerdown', 'click', 'keydown', 'wheel', 'focusin', 'input', 'change']) {
+      document.addEventListener(type, restoreKey, { capture: true, passive: true, signal: shelfPreview.signal });
+    }
+  }
+  function renderShelf() {
+    const details = node('details', undefined, 'make-pose-shelf');
+    details.open = shelfOpen;
+    function rememberOpen() {
+      shelfOpen = details.open;
+      try { localStorage.setItem(shelfOpenKey, String(shelfOpen)); } catch {}
+    }
+    details.addEventListener('toggle', () => {
+      if (!details.isConnected) return;
+      rememberOpen();
+      revealSelection();
+    });
+    const contents = node('div', undefined, 'make-section make-shelf-contents');
+    const status = node('p', '');
+    status.setAttribute('role', 'status');
+    const list = node('div', undefined, 'make-shelf-list');
+    const actions = node('div', undefined, 'make-actions make-shelf-actions');
+    contents.append(status, list, actions);
+    details.append(node('summary', 'ポーズの棚'), contents);
+    function revealSelection() {
+      const card = list.querySelector('[aria-pressed="true"]');
+      if (!card || !list.clientWidth) return;
+      const left = card.offsetLeft - 4;
+      const right = card.offsetLeft + card.offsetWidth + 4;
+      if (left < list.scrollLeft) list.scrollLeft = left;
+      if (right > list.scrollLeft + list.clientWidth) list.scrollLeft = right - list.clientWidth;
+    }
+    function save(next) {
+      try {
+        localStorage.setItem(POSE_SHELF_KEY, JSON.stringify(next));
+      } catch {
+        status.textContent = 'ポーズの棚を保存できませんでした。';
+        return false;
+      }
+      shelf = next;
+      status.textContent = '';
+      return true;
+    }
+    function hasSpace() {
+      if (shelf.length < POSE_SHELF_LIMIT) return true;
+      status.textContent = `ポーズの棚は${POSE_SHELF_LIMIT}個までです。空きを作ってから追加してください。`;
+      return false;
+    }
+    function rename(item) {
+      const form = node('form');
+      const label = node('label', 'ポーズの名前'); label.htmlFor = 'make-shelf-name';
+      const input = node('input');
+      Object.assign(input, { id: label.htmlFor, type: 'text', value: item.name,
+        required: true, maxLength: POSE_SHELF_NAME_LIMIT });
+      const formActions = node('div', undefined, 'make-actions');
+      const submit = node('button', 'この名前にする'); submit.type = 'submit';
+      formActions.append(submit);
+      button(formActions, 'やめる', () => update(true));
+      form.append(label, input, formActions);
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        guard(() => {
+          if (!input.value.trim()) { input.setCustomValidity('ポーズの名前を入れてください'); input.reportValidity(); return; }
+          if (save(renameShelfPose(shelf, item.id, input.value))) update(true);
+        });
+      });
+      input.addEventListener('input', () => input.setCustomValidity(''));
+      actions.replaceChildren(form);
+      input.focus();
+      input.select();
+    }
+    function update(focus = false) {
+      const scroll = list.scrollLeft;
+      list.replaceChildren();
+      actions.replaceChildren();
+      actions.hidden = true;
+      if (!shelf.length) {
+        list.append(node('p', '棚にポーズはありません。'));
+        if (focus) details.querySelector('summary').focus();
+        return;
+      }
+      let selectedCard;
+      for (const item of shelf) {
+        const selected = item.id === shelfSelection;
+        const card = button(list, item.name, () => { shelfSelection = item.id; update(true); }, selected);
+        card.className = 'make-shelf-card';
+        card.draggable = true;
+        card.addEventListener('dragstart', event => {
+          event.dataTransfer.effectAllowed = 'copy';
+          event.dataTransfer.setData(SHELF_DRAG_TYPE, item.id);
+        });
+        if (item.thumbnail) {
+          const image = node('img');
+          Object.assign(image, { src: item.thumbnail, alt: '', width: 96, height: 96, loading: 'lazy', draggable: false });
+          image.addEventListener('error', () => { image.hidden = true; }, { once: true });
+          card.prepend(image);
+        }
+        if (selected) selectedCard = card;
+      }
+      list.scrollLeft = scroll;
+      if (!selectedCard) return;
+      actions.hidden = false;
+      revealSelection();
+      if (focus) selectedCard.focus({ preventScroll: true });
+      const index = shelf.findIndex(item => item.id === shelfSelection);
+      const item = shelf[index];
+      for (const label of ['このコマに当てる', '再生位置に差し込む']) {
+        button(actions, label, () => insertShelfPose(item.id, cursorTime())).disabled = !motion();
+      }
+      button(actions, '見る', () => viewShelfPose(item.state)).disabled = !getBody();
+      button(actions, '名前を変える', () => rename(item));
+      button(actions, '左右を入れ替えて棚に入れる', () => {
+        if (!hasSpace()) return;
+        const next = mirrorShelfPose(shelf, item.id);
+        const mirrored = next.at(-1);
+        if (active && getBody()) {
+          pausePlayback();
+          finishGesture();
+          const state = boundedShelfState(mirrored.state);
+          const restore = motion() ? showCursor : viewShelfOnBody(state);
+          try {
+            if (motion()) displayPose(state, cursorTime());
+            mirrored.thumbnail = captureShelfThumbnail();
+          } finally { restore(); }
+        }
+        if (save(next)) { shelfSelection = mirrored.id; update(true); }
+      });
+      button(actions, '消す', () => {
+        if (!window.confirm(`「${item.name}」を消しますか？`)) return;
+        if (save(removeShelfPose(shelf, item.id))) {
+          shelfSelection = (shelf[index] ?? shelf[index - 1])?.id ?? null;
+          update(true);
+        }
+      });
+      for (const [label, direction] of [['左へ', -1], ['右へ', 1]]) {
+        button(actions, label, () => {
+          if (save(moveShelfPose(shelf, item.id, direction))) update(true);
+        }).disabled = !shelf[index + direction];
+      }
+    }
+    update();
+    return {
+      details,
+      addCurrentPose() {
+        details.open = true;
+        rememberOpen();
+        if (!hasSpace()) return;
+        pausePlayback();
+        finishGesture();
+        showCursor();
+        const next = addShelfPose(shelf, cursorPose(), { thumbnail: captureShelfThumbnail() });
+        if (next !== shelf && save(next)) {
+          shelfSelection = shelf.at(-1).id;
+          update();
+        }
+      },
+    };
+  }
   function render() {
     cancelRangeTask();
     panel.replaceChildren(node('h2', '作る', 'make-visually-hidden'));
     rangeInput = null;
+    previousPoseButton = null;
     const current = motion();
     const main = panel.closest('main');
     if (hasOverlay && main) main.dataset.makeMiddle = String(!!current && keyIndex > 0 && keyIndex < current.keys.length - 1);
@@ -317,7 +685,12 @@ export function createMakePanel({
     const motionRow = node('div', undefined, 'make-motion-row'); first.append(motionRow);
     if (getState().custom.length) {
       select(motionRow, '自分で作った動き', getState().custom.map(item => [item.name, item.label]), selectedName,
-        name => { selectedName = name; keyIndex = 0; formMode = null; menuOpen = false; controlsChanged(); }, 'make-motion');
+        name => {
+          pausePlayback(false);
+          finishGesture();
+          selectedName = name; keyIndex = 0; formMode = null; menuOpen = false;
+          showPose(); render();
+        }, 'make-motion');
       const more = button(motionRow, '…', () => { menuOpen = !menuOpen; render(); });
       more.setAttribute('aria-label', '動きの操作'); more.setAttribute('aria-expanded', String(menuOpen));
       more.setAttribute('aria-controls', 'make-motion-menu');
@@ -332,6 +705,7 @@ export function createMakePanel({
       button(menu, '名前を変える', () => { formMode = 'rename'; menuOpen = false; render(); });
       button(menu, 'この動きを消す', () => {
         if (!window.confirm(`「${motion().label}」を消しますか？`)) return;
+        pausePlayback(false);
         finishGesture();
         const state = getState(), removed = `u/${selectedName}`;
         state.custom = state.custom.filter(item => item.name !== selectedName);
@@ -350,36 +724,12 @@ export function createMakePanel({
       });
       first.append(chest.element);
     }
-    if (!current) return;
+    const poseShelf = renderShelf();
+    if (!current) { panel.append(poseShelf.details); return; }
 
-    const keys = node('section', undefined, 'make-section make-key-section'); panel.append(keys);
-    const keyToolbar = node('div', undefined, 'make-key-toolbar'); keys.append(keyToolbar);
-    const keyRow = node('div', undefined, 'make-keys'); keyToolbar.append(keyRow);
-    const previewButton = button(keyToolbar, '再生する', () => { finishGesture(); return preview(`u/${selectedName}`); });
-    previewButton.className = 'make-preview';
-    current.keys.forEach((key, index) => button(keyRow,
-      index === 0 ? '最初' : index === current.keys.length - 1 ? '最後' : `中間 ${key.t.toFixed(2)}秒`,
-      () => selectKey(index), index === keyIndex));
-    const neighbor = keyIndex === current.keys.length - 1 ? keyIndex - 1 : keyIndex + 1;
-    const middleTime = (current.keys[keyIndex].t + current.keys[neighbor].t) / 2;
-    const add = button(keyRow, '中間を足す', () => {
-      const next = addMiddleKey(motion(), middleTime);
-      edit(next, next.keys.findIndex(key => Math.abs(key.t - middleTime) < 1e-8));
-    });
-    add.disabled = middleTime <= 0.02 || middleTime >= current.duration - 0.02
-      || current.keys.some(key => Math.abs(key.t - middleTime) < 0.01 - 1e-9);
-    if (keyIndex > 0 && keyIndex < current.keys.length - 1) {
-      const timeRow = node('div', undefined, 'make-key-time'); keys.append(timeRow);
-      const label = node('label', 'このコマの時刻'); label.htmlFor = 'make-key-time';
-      const input = node('input');
-      Object.assign(input, { id: 'make-key-time', type: 'range', min: current.keys[keyIndex - 1].t + 0.01,
-        max: current.keys[keyIndex + 1].t - 0.01, step: '0.001', value: current.keys[keyIndex].t });
-      const output = node('output', `${current.keys[keyIndex].t.toFixed(2)} 秒`); output.htmlFor = input.id;
-      input.addEventListener('input', () => { output.value = `${Number(input.value).toFixed(2)} 秒`; });
-      input.addEventListener('change', () => guard(() => edit(moveKey(motion(), keyIndex, Number(input.value)))));
-      timeRow.append(label, output, input);
-      button(timeRow, 'この中間を消す', () => edit(removeKey(motion(), keyIndex), keyIndex - 1));
-    }
+    panel.append(timeline.element);
+    timeline.restoreScroll();
+    timeline.update();
 
     const pose = section('ポーズを直す');
     const finger = selectedFinger();
@@ -395,8 +745,8 @@ export function createMakePanel({
       try { localStorage.setItem('moju.make.showFingerJoints', String(value)); } catch {}
       updateOverlay();
     });
-    pose.addEventListener('pointerdown', restoreKey, true);
-    pose.addEventListener('focusin', restoreKey);
+    pose.addEventListener('pointerdown', () => pausePlayback(), true);
+    pose.addEventListener('focusin', () => pausePlayback());
     const row1 = node('div', undefined, 'make-pose-row'); pose.append(row1);
     const joints = node('div', undefined, 'make-field'); row1.append(joints);
     select(joints, '関節', [...bodyJoints, ...fingerJoints].map(({ name, label, group }) => [name, label, group]),
@@ -460,25 +810,36 @@ export function createMakePanel({
     pose.append(slider, rangeHint, explanation);
     const actions = node('div', undefined, 'make-actions'); pose.append(actions);
     undoButton = button(actions, '元に戻す', () => {
+      pausePlayback(false);
       finishGesture();
       const previous = history().pop(); if (!previous) return;
       const renamed = previous.motion.label !== motion().label;
       replaceMotion(previous.motion); keyIndex = previous.keyIndex;
-      notify(renamed); showPose(); render();
+      viewingTime = previous.viewingTime;
+      notify(renamed); showCursor(); render();
     });
     undoButton.disabled = !history().length;
-    button(actions, 'この関節を立ち姿に戻す', () => {
-      const state = copy(keyState()); delete state.pose[joint];
+    button(actions, 'この関節を立ち姿に戻す', () => editPose(base => {
+      const state = copy(base); delete state.pose[joint];
       if (joint === waist()) state.hips = [0, 0, 0];
-      edit(setKeyState(motion(), keyIndex, state));
+      return state;
+    }));
+    button(actions, 'このコマを立ち姿に戻す', () => editPose(standing));
+    button(actions, '左右を入れ替える', () => editPose(mirrorState));
+    previousPoseButton = button(actions, '前のコマから写す', () => {
+      const prior = previousKey();
+      if (prior) editPose(() => prior);
     });
-    button(actions, 'このコマを立ち姿に戻す', () => edit(setKeyState(motion(), keyIndex, standing())));
-    button(actions, '左右を入れ替える', () => edit(setKeyState(motion(), keyIndex, mirrorState(keyState()))));
-    if (keyIndex > 0) button(actions, '前のコマから写す', () => edit(setKeyState(motion(), keyIndex, motion().keys[keyIndex - 1])));
+    previousPoseButton.disabled = !previousKey();
+    button(actions, '今のポーズを棚に入れる', poseShelf.addCurrentPose);
+    panel.append(poseShelf.details);
 
     const settingsBox = node('details', undefined, 'make-settings'); settingsBox.open = settingsOpen;
     settingsBox.append(node('summary', '動きの設定')); panel.append(settingsBox);
     const settings = node('div', undefined, 'make-section'); settingsBox.append(settings);
+    if (preview) button(settings, '仕上がりを再生', () => {
+      pausePlayback(false); finishGesture(); return preview(`u/${selectedName}`);
+    }).className = 'make-preview';
     settingsBox.addEventListener('toggle', () => { settingsOpen = settingsBox.open; });
     const durationLabel = node('label', '長さ(秒)'); durationLabel.htmlFor = 'make-duration';
     const duration = node('input');
@@ -524,8 +885,6 @@ export function createMakePanel({
     button(polishActions, 'おすすめの強さにする', () => edit({ ...motion(), polish: normalizePolish(RECOMMENDED_POLISH) }));
     button(polishActions, '全部 0 に戻す', () => edit({ ...motion(), polish: normalizePolish(DEFAULT_POLISH) }));
     refreshRange();
-    const selectedKey = keyRow.querySelector('[aria-pressed="true"]');
-    if (selectedKey) keyRow.scrollLeft = selectedKey.offsetLeft - keyRow.offsetLeft;
   }
 
   const overlay = hasOverlay ? node('div', undefined, 'make-joint-overlay') : null;
@@ -707,18 +1066,22 @@ export function createMakePanel({
     }
   }
   function refresh({ clearHistory = false } = {}) {
+    pausePlayback(false);
     finishGesture();
     syncFingerJoints();
     if (clearHistory) histories.clear();
     const state = getState();
     const selected = state.selectedMotion.startsWith('u/') ? state.selectedMotion.slice(2) : selectedName;
-    selectedName = state.custom.some(item => item.name === selected) ? selected : state.custom[0]?.name ?? null;
+    const next = state.custom.some(item => item.name === selected) ? selected : state.custom[0]?.name ?? null;
+    if (next !== selectedName) keyIndex = 0;
+    selectedName = next;
     keyIndex = Math.min(keyIndex, (motion()?.keys.length ?? 1) - 1);
     formMode = null;
     showPose(); render(); updateOverlay();
   }
   return {
     selectMotion(name) {
+      pausePlayback(false);
       finishGesture();
       if (selectedName !== name) keyIndex = 0;
       selectedName = name;
@@ -726,29 +1089,38 @@ export function createMakePanel({
       showPose(); render(); updateOverlay();
     },
     setActive(value) {
-      finishGesture(); active = value;
+      pausePlayback(false);
+      finishGesture();
+      if (!value && shelfPreview) restoreKey();
+      active = value;
       if (active) refresh();
-      else { cancelRangeTask(); restoreView(); }
+      else { cancelRangeTask(); timeline.resetPointer(); restoreView(); }
       updateOverlay();
     },
     refresh,
     updateOverlay,
     isFocused: () => !!closeUp,
     select: selectJoint,
+    editJoints,
+    beginViewerEdit,
     seek,
     dispose() {
+      pausePlayback(false);
       active = false;
+      clearShelfPreview();
       restoreView();
       cancelRangeTask();
       finishGesture();
       session?.dispose();
       session = null;
+      timeline.dispose();
       overlay?.remove();
       panel.replaceChildren();
       panel.classList.remove('make-panel');
     },
     state: () => copy({ active, motion: motion() ?? null, keyIndex, joint, mode, axis, chain, pinFeet,
       rangeReady: mode === 'angle' || !motion() || rangeReady,
-      rotationJoint: targetJoint(), pose: keyState() ?? null, undoCount: history().length, showJoints, showFingerJoints, viewingTime }),
+      rotationJoint: targetJoint(), pose: motion() ? cursorPose() : null, undoCount: history().length,
+      showJoints, showFingerJoints, viewingTime, playing: playback !== null }),
   };
 }

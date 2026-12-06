@@ -727,6 +727,7 @@ export async function start() {
     panel: $('#make-editor'), viewer: $('#viewer'), camera, controls,
     getState: () => state, getBody: () => context?.body,
     getRig: () => context?.body.rig ?? null,
+    renderView: () => renderer.render(scene, camera),
     guard, preview: name => selectMotion(name),
     onChange(catalogChanged) {
       if (context) {
