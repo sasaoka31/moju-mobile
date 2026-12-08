@@ -60,6 +60,11 @@
         <p id="motion-empty" role="status" hidden>当てはまる動きがありません。</p>
         <div id="motion-list"></div>
       </section>
+      <section id="panel-post" role="tabpanel" aria-labelledby="tab-post" hidden>
+        <h2>猛獣便</h2>
+        <p class="post-hint">Claude が作った動きの下書きです。「再生する」を押すと上で動きます。</p>
+        <div id="post-list"></div>
+      </section>
       <section id="panel-make" role="tabpanel" aria-labelledby="tab-make" hidden>
         <p id="make-unavailable" hidden>この体ではまだ使えません</p>
         <div id="make-editor"></div>
@@ -102,6 +107,7 @@
   <nav id="tabs" role="tablist" aria-label="編集する項目">
     <button id="tab-body" role="tab" aria-controls="panel-body" aria-selected="true" type="button">素体</button>
     <button id="tab-motion" role="tab" aria-controls="panel-motion" aria-selected="false" tabindex="-1" type="button">動き</button>
+    <button id="tab-post" role="tab" aria-controls="panel-post" aria-selected="false" tabindex="-1" type="button">猛獣便</button>
     <button id="tab-make" role="tab" aria-controls="panel-make" aria-selected="false" tabindex="-1" type="button">作る</button>
     <button id="tab-tuning" role="tab" aria-controls="panel-tuning" aria-selected="false" tabindex="-1" type="button">調整</button>
     <button id="tab-export" role="tab" aria-controls="panel-export" aria-selected="false" tabindex="-1" type="button">書き出す</button>
@@ -121,7 +127,9 @@
       window.__mobile.ready.catch(() => {});
       addEventListener('error', event => report(event.error ?? event.message));
       addEventListener('unhandledrejection', event => report(event.reason));
-      import('./mobile.js').then(module => module.start()).then(resolveReady, error => {
+      // 新しい版が出ていたら、覚えている古いファイルを取り直してから読み込む。
+      import('./version_check.mjs').then(module => module.refreshIfNew()).catch(() => {})
+        .then(() => import('./mobile.js')).then(module => module.start()).then(resolveReady, error => {
         report(error); rejectReady(error);
       });
     })();

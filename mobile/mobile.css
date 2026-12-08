@@ -54,10 +54,22 @@ summary { min-height: 44px; padding: 10px 8px; line-height: 1.4; cursor: pointer
 .page-sharing h3 { margin: 0 0 12px; font-size: 18px; }
 .share-actions { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin: 12px 0; }
 .share-actions button { min-width: 0; }
-#tabs { flex: none; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 3px; padding: 4px 2px calc(4px + env(safe-area-inset-bottom)); background: #f6f3eb; border-top: 1px solid #c4cdc5; }
+#tabs { flex: none; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 3px; padding: 4px 2px calc(4px + env(safe-area-inset-bottom)); background: #f6f3eb; border-top: 1px solid #c4cdc5; }
 #tabs button { padding: 8px 1px; min-width: 0; min-height: 44px; line-height: 1.25; }
 #tabs button[aria-selected="true"] { background: #23765b; color: white; border-color: #23765b; }
-#tabs button { font-size: clamp(14px, 4vw, 16px); white-space: nowrap; overflow-wrap: normal; }
+#tabs button { font-size: clamp(12px, 3.5vw, 16px); white-space: nowrap; overflow-wrap: normal; }
+.post-hint { margin: 0 0 10px; }
+.post-card { border: 1px solid #c4cdc5; border-radius: 8px; padding: 10px 12px; margin: 0 0 12px; background: #fffefa; }
+.post-card h3 { margin: 0 0 6px; font-size: 17px; }
+.post-card h3 small { font-weight: normal; color: #5d6b63; font-size: 13px; }
+.post-card p { margin: 0 0 6px; }
+.post-card ul { margin: 0 0 8px; padding-left: 1.2em; }
+.post-check-title { font-weight: bold; }
+.post-card button { min-height: 44px; margin: 4px 0 8px; padding: 8px 16px; }
+.post-card button[aria-pressed="true"] { background: #23765b; color: white; border-color: #23765b; }
+.post-card label { display: block; margin-top: 4px; }
+.post-card textarea { box-sizing: border-box; width: 100%; font-size: 16px; }
+#update-banner { display: flex; gap: 8px; align-items: center; justify-content: space-between; background: #fff3c4; border: 1px solid #d9b43a; border-radius: 8px; padding: 6px 10px; }
 /* 編集時は時間を中央にまとめ、コマとつまみが同じ画面に収まる高さを残す。 */
 main[data-tab="make"] { grid-template-rows: clamp(180px, 30dvh, 220px) 56px minmax(0, 1fr); }
 main[data-tab="make"][data-make-middle="true"] { grid-template-rows: clamp(140px, 24dvh, 180px) 56px minmax(0, 1fr); }

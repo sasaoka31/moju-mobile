@@ -14,7 +14,8 @@ import { applyFingerPose, updateHelpers, setPose } from '../src/skin.mjs';
 import { exportGlb } from '../src/export_glb.mjs';
 import { writeSettingsFile, readSettingsFile } from '../src/settings_file.mjs';
 import { retargetCustomClips, normalizeCustomMotion } from '../src/custom_motion.mjs';
-import { buildMannequin75SampleMotions, parseAddedSamples } from '../src/sample_motions_mannequin75.mjs';
+import { buildMannequin75SampleMotions, parseAddedSamples, SAMPLE_NOTES } from '../src/sample_motions_mannequin75.mjs';
+import { latestVersion, refreshIfNew } from './version_check.mjs';
 import { createMobileMake } from './mobile_make.js';
 import { STANDARD_NAMES, MOBILE_IMPORTED_BODY, IMPORTED_HEIGHT_INFO, defaultState, normalizeState, serializeState,
   parseState, serializeBodySettings, applySettingsFile, motionGroups, exportNames, pageAddress } from './mobile_state.mjs';
@@ -399,6 +400,7 @@ export async function start() {
     }
     if (request !== bodyRequest) { disposeBody(nextBody); return; }
     if (state.body === MOBILE_IMPORTED_BODY.id) addSampleMotions(nextBody.joints);
+    if ($('main').dataset.tab === 'post') renderPost();
     loadingBody = false;
     const previous = context?.body;
     if (mixer) { mixer.stopAllAction(); mixer.uncacheRoot(previous.group); mixer = null; }
@@ -608,7 +610,69 @@ export async function start() {
   }
   $('#motion-search').addEventListener('input', filterMotions);
 
-  const tabNames = ['body', 'motion', 'make', 'tuning', 'export'];
+  // 猛獣便: Claude が作った動きの下書きを並べる。押すと上で再生し、メモはこの端末に残す(送るしくみは準備中)。
+  const DRAFT_MEMO_KEY = 'moju.mobile.draftMemos';
+  let draftMemos = {};
+  try {
+    const saved = JSON.parse(localStorage.getItem(DRAFT_MEMO_KEY));
+    if (saved && typeof saved === 'object' && !Array.isArray(saved)) draftMemos = saved;
+  } catch { /* 初めて。 */ }
+  function renderPost() {
+    const list = $('#post-list');
+    list.replaceChildren();
+    const make = (tag, text, className) => {
+      const element = document.createElement(tag);
+      if (text !== undefined) element.textContent = text;
+      if (className) element.className = className;
+      return element;
+    };
+    const drafts = Object.entries(SAMPLE_NOTES).sort(([, a], [, b]) => b.made.localeCompare(a.made));
+    for (const [name, info] of drafts) {
+      const motion = state.custom.find(item => item.name === name);
+      const card = make('article', undefined, 'post-card');
+      card.dataset.draft = name;
+      const heading = make('h3', motion?.label ?? info.label);
+      heading.append(make('small', ` ${info.made}`));
+      card.append(heading, make('p', info.note));
+      if (info.check.length) {
+        card.append(make('p', '気になる所', 'post-check-title'));
+        const checks = make('ul');
+        for (const item of info.check) checks.append(make('li', item));
+        card.append(checks);
+      }
+      const play = make('button', motion ? '再生する' : 'もう一度入れる');
+      play.type = 'button';
+      if (motion && state.selectedMotion === `u/${name}`) play.setAttribute('aria-pressed', 'true');
+      play.disabled = !motion && !(context?.bodyId === MOBILE_IMPORTED_BODY.id && context.body?.joints);
+      play.addEventListener('click', () => guard(async () => {
+        if (!motion) {
+          const sample = buildMannequin75SampleMotions(context.body.joints).find(item => item.name === name);
+          if (!sample) return;
+          state.custom.push(normalizeCustomMotion(sample));
+          refreshCatalog(); renderMotions(); remember(false);
+          renderPost();
+          return;
+        }
+        await selectMotion(`u/${name}`);
+        renderPost();
+      }));
+      card.append(play);
+      const memoLabel = make('label', 'メモ(どこが近い・どこを直したいか)');
+      const memo = make('textarea');
+      memo.id = `post-memo-${name}`;
+      memoLabel.htmlFor = memo.id;
+      memo.rows = 2;
+      memo.value = typeof draftMemos[name] === 'string' ? draftMemos[name] : '';
+      memo.addEventListener('input', () => {
+        draftMemos[name] = memo.value;
+        try { localStorage.setItem(DRAFT_MEMO_KEY, JSON.stringify(draftMemos)); } catch { /* 覚えられなくても書ける。 */ }
+      });
+      card.append(memoLabel, memo, make('small', 'Claude へ送るしくみは準備中です。メモはこの端末に残ります。'));
+      list.append(card);
+    }
+  }
+
+  const tabNames = ['body', 'motion', 'post', 'make', 'tuning', 'export'];
   function canEditPose() {
     return $('main').dataset.tab === 'make' && !loadingBody && context?.bodyId === state.body;
   }
@@ -621,6 +685,7 @@ export async function start() {
     }
     makeEditor?.setActive(canEditPose());
     if (name !== 'make' && editingMotion) guard(() => selectMotion(state.selectedMotion, false));
+    if (name === 'post') renderPost();
     $('#panels').scrollTop = 0;
   }
   tabNames.forEach((name, index) => {
@@ -794,13 +859,42 @@ export async function start() {
   makeEditor.refresh();
   renderBodySettings(); renderTuning(); renderMotions(); refreshFields();
   // 読めない場合も初期表示の「手元の開発版」を残し、編集を続ける。
+  let loadedHash = null;
   fetch(new URL('../version.json', import.meta.url), { cache: 'no-store' })
     .then(response => { if (!response.ok) throw new Error('版を読めません'); return response.json(); })
     .then(version => {
       if (typeof version.builtAt !== 'string' || !Number.isFinite(Date.parse(version.builtAt)) ||
           typeof version.commit !== 'string') return;
       $('#site-version').textContent = `版: ${version.builtAt.slice(0, 10)} (${version.commit})`;
+      if (typeof version.hash === 'string') loadedHash = version.hash;
     }).catch(() => {});
+  // 開いたまま新しい版が出たら、画面に戻ったときに知らせ、押すと取り直して読み込み直す。
+  let lastUpdateCheck = Date.now();
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden || Date.now() - lastUpdateCheck < 60000) return;
+    lastUpdateCheck = Date.now();
+    guard(async () => {
+      const version = await latestVersion({ base: new URL('../', import.meta.url) });
+      if (!version || !loadedHash || version.hash === loadedHash) return;
+      let banner = $('#update-banner');
+      if (!banner) {
+        banner = document.createElement('p');
+        banner.id = 'update-banner';
+        banner.setAttribute('role', 'status');
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = '読み込み直す';
+        button.addEventListener('click', () => guard(async () => {
+          button.disabled = true;
+          await refreshIfNew();
+          location.reload();
+        }));
+        banner.append('新しい版があります。', button);
+        $('#panels').prepend(banner);
+      }
+      banner.hidden = false;
+    });
+  });
   if (state.selectedMotion.startsWith('q')) { showTab('motion'); quaterniusDetails.open = true; }
   resize();
   let previousFrame = null;

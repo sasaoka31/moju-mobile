@@ -94,3 +94,19 @@ export function parseAddedSamples(text, legacy = ['SampleBow', 'SampleWave', 'Sa
     return Array.isArray(value) ? value.filter(name => typeof name === 'string') : [];
   } catch { return []; }
 }
+
+/** Claude が作った動きの下書きの説明(スマホ版の「猛獣便」に出す)。made は作った日、check は Claude が気になっている所。 */
+export const SAMPLE_NOTES = Object.freeze({
+  SamplePunch: Object.freeze({ label: '見本: 右ストレート', made: '2026-12-08',
+    note: '構え → ため(右肩を引く) → 一気に打つ → 伸び切る → 構えに戻る。1.4 秒。両手はグー。',
+    check: Object.freeze(['足が両足そろった立ち方のままで、踏み込みがありません', '構えの拳が少し高いかもしれません']) }),
+  SampleSquat: Object.freeze({ label: '見本: しゃがんで立つ', made: '2026-12-05',
+    note: '気をつけ → 股・ひざ・足首を曲げてしゃがむ(上体を少し前に倒し、腕を前に出す) → 立ち上がる。3 秒。',
+    check: Object.freeze([]) }),
+  SampleWave: Object.freeze({ label: '見本: 手をふる', made: '2026-12-05',
+    note: '右腕を肩より上に上げ、ひじを曲げて手首を左右に 3 回ふる。3 秒でくり返す。',
+    check: Object.freeze([]) }),
+  SampleBow: Object.freeze({ label: '見本: おじぎ', made: '2026-12-05',
+    note: '気をつけ → 腰と背骨を曲げて深くおじぎ → ゆっくり気をつけに戻る。2.5 秒。',
+    check: Object.freeze([]) }),
+});
