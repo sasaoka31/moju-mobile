@@ -1,9 +1,9 @@
 {
-  "builtAt": "2026-12-08T12:08:32.695Z",
-  "commit": "dc1186e",
+  "builtAt": "2026-12-08T19:25:02.680Z",
+  "commit": "e177f76",
   "dirty": false,
-  "hash": "40833bec0ab58bac1f6e471c5e6f583d16b0b8b010679a01fb4793da47c6caea",
-  "files": 49,
+  "hash": "66ac58020e83a853e6892732c67434c7460939a0447ccfbf9691bb0f2bf593e5",
+  "files": 50,
   "paths": [
     ".nojekyll",
     "assets/bodies/imported/mannequin75.glb",
@@ -27,6 +27,7 @@
     "src/joint_limits.mjs",
     "src/joint_presets.mjs",
     "src/keypose.mjs",
+    "src/limits_mannequin75.mjs",
     "src/make_panel.css",
     "src/make_panel.js",
     "src/mannequin.mjs",

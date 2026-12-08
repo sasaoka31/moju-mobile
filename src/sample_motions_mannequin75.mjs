@@ -1,4 +1,10 @@
-import { MathUtils, Vector3 } from 'three';
+import { Euler, MathUtils, Matrix4, Quaternion, Vector3 } from 'three';
+import { DEFAULT_LIMITS, limitsFor } from './joint_limits.mjs';
+import { MANNEQUIN75_LIMITS } from './limits_mannequin75.mjs';
+
+// 見本の動きを作るときに使う、デッサン人形の曲がる範囲(初期値に決めた範囲を重ねる)。
+const SAMPLE_LIMITS = Object.fromEntries(Object.keys({ ...DEFAULT_LIMITS, ...MANNEQUIN75_LIMITS })
+  .map(name => [name, { ...limitsFor(name), ...(MANNEQUIN75_LIMITS[name] ?? {}) }]));
 import { handShape } from './joint_presets.mjs';
 
 const attention = {
@@ -68,7 +74,52 @@ export function buildMannequin75SampleMotions(joints) {
       LeftUpperArm: [-55, 0, 12], LeftLowerArm: [-115, 0, 0],
       Spine: [4, 0, 0], Chest: [4, 0, 0],
     };
-    const stance = (t, upper, band = {}) => ({ ...groundedKey(t, { ...fists, ...guard, ...upper }, -18, 30), ...band });
+    // 決まり帳: 打たない方の手は顔の前に残す。胸と腰をひねっても左手首が構えの場所から動かないように、
+    // 左腕(肩・ひじ)の角度を、曲がる範囲の中で少しずつ動かして探す。
+    const byName = new Map(joints.map(joint => [joint.name, joint]));
+    const handPosition = pose => {
+      const chain = [];
+      for (let joint = byName.get('LeftHand'); joint; joint = joint.parent ? byName.get(joint.parent) : null) chain.unshift(joint);
+      const matrix = new Matrix4();
+      let previous = null;
+      for (const joint of chain) {
+        const offset = new Vector3().fromArray(joint.position);
+        if (previous) offset.sub(new Vector3().fromArray(previous.position));
+        const angles = pose[joint.name] ?? [0, 0, 0];
+        matrix.multiply(new Matrix4().compose(offset,
+          new Quaternion().setFromEuler(new Euler(...angles.map(MathUtils.degToRad), 'XYZ')), new Vector3(1, 1, 1)));
+        previous = joint;
+      }
+      return new Vector3().setFromMatrixPosition(matrix);
+    };
+    const free = [['LeftUpperArm', 0], ['LeftUpperArm', 1], ['LeftUpperArm', 2], ['LeftLowerArm', 0], ['LeftLowerArm', 1]];
+    const holdLeftHand = (start, target) => {
+      let pose = { ...start, LeftUpperArm: [...start.LeftUpperArm], LeftLowerArm: [...start.LeftLowerArm] };
+      let best = handPosition(pose).distanceTo(target);
+      for (let step = 16; step >= 0.1; step /= 2) {
+        for (let improved = true; improved;) {
+          improved = false;
+          for (const [name, axis] of free) {
+            const [min, max] = SAMPLE_LIMITS[name][['x', 'y', 'z'][axis]];
+            for (const direction of [1, -1]) {
+              const value = Math.round(MathUtils.clamp(pose[name][axis] + direction * step, min, max) * 10) / 10;
+              if (value === pose[name][axis]) continue;
+              const trial = { ...pose, [name]: [...pose[name]] };
+              trial[name][axis] = value;
+              const distance = handPosition(trial).distanceTo(target);
+              if (distance < best - 1e-7) { pose = trial; best = distance; improved = true; }
+            }
+          }
+        }
+      }
+      return pose;
+    };
+    const guardHand = handPosition({ ...fists, ...guard });
+    const stance = (t, upper, band = {}) => {
+      let pose = { ...fists, ...guard, ...upper };
+      if (!upper.LeftUpperArm) pose = holdLeftHand(pose, guardHand);
+      return { ...groundedKey(t, pose, -18, 30), ...band };
+    };
     return {
       name: 'SamplePunch', label: '見本: 右ストレート', duration: 1.4, loop: false, ease: 'ease',
       keys: [
@@ -98,7 +149,7 @@ export function parseAddedSamples(text, legacy = ['SampleBow', 'SampleWave', 'Sa
 /** Claude が作った動きの下書きの説明(スマホ版の「猛獣便」に出す)。made は作った日、check は Claude が気になっている所。 */
 export const SAMPLE_NOTES = Object.freeze({
   SamplePunch: Object.freeze({ label: '見本: 右ストレート', made: '2026-12-08',
-    note: '構え → ため(右肩を引く) → 一気に打つ → 伸び切る → 構えに戻る。1.4 秒。両手はグー。',
+    note: '構え → ため(右肩を引く) → 一気に打つ → 伸び切る → 構えに戻る。1.4 秒。両手はグー。12/08 直し: 打つときも左手は顔の前に残す。',
     check: Object.freeze(['足が両足そろった立ち方のままで、踏み込みがありません', '構えの拳が少し高いかもしれません']) }),
   SampleSquat: Object.freeze({ label: '見本: しゃがんで立つ', made: '2026-12-05',
     note: '気をつけ → 股・ひざ・足首を曲げてしゃがむ(上体を少し前に倒し、腕を前に出す) → 立ち上がる。3 秒。',

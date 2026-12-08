@@ -16,7 +16,7 @@ import { writeSettingsFile, readSettingsFile } from '../src/settings_file.mjs';
 import { retargetCustomClips, normalizeCustomMotion } from '../src/custom_motion.mjs';
 import { buildMannequin75SampleMotions, parseAddedSamples, SAMPLE_NOTES } from '../src/sample_motions_mannequin75.mjs';
 import { latestVersion, refreshIfNew } from './version_check.mjs';
-import { createPostRelay } from './post_relay.mjs';
+import { createPostRelay, createSentDrafts } from './post_relay.mjs';
 import { createMobileMake } from './mobile_make.js';
 import { STANDARD_NAMES, MOBILE_IMPORTED_BODY, IMPORTED_HEIGHT_INFO, defaultState, normalizeState, serializeState,
   parseState, serializeBodySettings, applySettingsFile, motionGroups, exportNames, pageAddress } from './mobile_state.mjs';
@@ -620,6 +620,12 @@ export async function start() {
   } catch { /* 初めて。 */ }
   const postRelay = createPostRelay();
   let postStatus = '';
+  // 送ったメモを覚え、同じメモを二度送らない(書き直すとまた送れる)。
+  const sentMemos = {};
+  // 送れた下書きのカードは消す(送れたと分かるように)。「送った下書きも見る」でまた出せる。
+  const sentDrafts = createSentDrafts();
+  let showSentDrafts = false;
+  let postScroll = false;
   function renderPostConnection(list, make) {
     const box = make('div', undefined, 'post-connection');
     if (postRelay.paired()) {
@@ -650,6 +656,8 @@ export async function start() {
     if (postStatus) {
       const status = make('p', postStatus, 'post-status');
       status.setAttribute('role', 'status');
+      // 送ってカードが消えたら、上の知らせが見える所まで戻す。
+      if (postScroll) { postScroll = false; queueMicrotask(() => status.scrollIntoView?.({ block: 'nearest' })); }
       box.append(status);
     }
     list.append(box);
@@ -665,13 +673,28 @@ export async function start() {
     };
     renderPostConnection(list, make);
     const drafts = Object.entries(SAMPLE_NOTES).sort(([, a], [, b]) => b.made.localeCompare(a.made));
+    const sentCount = drafts.filter(([name, info]) => sentDrafts.isSent(name, info)).length;
+    if (sentCount) {
+      const toggle = make('button', showSentDrafts ? '送った下書きを隠す' : `送った下書きも見る(${sentCount})`, 'post-sent-toggle');
+      toggle.type = 'button';
+      toggle.setAttribute('aria-pressed', String(showSentDrafts));
+      toggle.addEventListener('click', () => { showSentDrafts = !showSentDrafts; renderPost(); });
+      list.append(toggle);
+    }
+    if (!showSentDrafts && drafts.length && sentCount === drafts.length) {
+      list.append(make('p', '今の下書きは全部送りました。Claude が作り直したり新しく作ったりすると、ここに出ます。', 'post-empty'));
+    }
     for (const [name, info] of drafts) {
+      const wasSent = sentDrafts.isSent(name, info);
+      if (wasSent && !showSentDrafts) continue;
       const motion = state.custom.find(item => item.name === name);
       const card = make('article', undefined, 'post-card');
       card.dataset.draft = name;
+      if (wasSent) card.classList.add('is-sent');
       const heading = make('h3', motion?.label ?? info.label);
       heading.append(make('small', ` ${info.made}`));
       card.append(heading, make('p', info.note));
+      if (wasSent) card.append(make('p', '送りました', 'post-sent-mark'));
       if (info.check.length) {
         card.append(make('p', '気になる所', 'post-check-title'));
         const checks = make('ul');
@@ -703,17 +726,21 @@ export async function start() {
       memo.value = typeof draftMemos[name] === 'string' ? draftMemos[name] : '';
       memo.addEventListener('input', () => {
         draftMemos[name] = memo.value;
+        send.disabled = !postRelay.paired() || sentMemos[name] === memo.value;
         try { localStorage.setItem(DRAFT_MEMO_KEY, JSON.stringify(draftMemos)); } catch { /* 覚えられなくても書ける。 */ }
       });
       const send = make('button', 'Claude へ送る', 'post-send');
       send.type = 'button';
-      send.disabled = !postRelay.paired();
+      send.disabled = !postRelay.paired() || sentMemos[name] === memo.value;
       send.addEventListener('click', () => guard(async () => {
         if (!memo.value.trim()) { postStatus = 'メモを書いてから送ってください。'; renderPost(); return; }
         send.disabled = true;
         try {
           await postRelay.send({ draft: name, label: motion?.label ?? info.label, memo: memo.value });
-          postStatus = `「${motion?.label ?? info.label}」へのメモを送りました。`;
+          sentMemos[name] = memo.value;
+          sentDrafts.mark(name, info);
+          postScroll = true;
+          postStatus = `「${motion?.label ?? info.label}」へのメモを送りました。カードはしまいました(「送った下書きも見る」で出せます)。`;
         } catch (error) { postStatus = error.message; }
         renderPost();
       }));

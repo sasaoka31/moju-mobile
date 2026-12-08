@@ -52,3 +52,20 @@ export function createPostRelay({ url = RELAY_URL, fetcher = globalThis.fetch?.b
     forget() { try { storage?.removeItem(POST_TOKEN_KEY); } catch { /* 覚えていなくてもよい */ } },
   };
 }
+
+export const SENT_DRAFTS_KEY = 'moju.post.sentDrafts';
+/** 送った下書きを端末に覚える(送ったカードは猛獣便から消す)。Claude が下書きを作り直す(日付や説明が変わる)と、また出す。 */
+export function createSentDrafts(storage = globalThis.localStorage) {
+  const stamp = info => `${info?.made ?? ''}|${info?.note ?? ''}`;
+  let sent = {};
+  try {
+    const saved = JSON.parse(storage?.getItem(SENT_DRAFTS_KEY) ?? 'null');
+    if (saved && typeof saved === 'object' && !Array.isArray(saved)) sent = saved;
+  } catch { /* 初めて。 */ }
+  const save = () => { try { storage?.setItem(SENT_DRAFTS_KEY, JSON.stringify(sent)); } catch { /* 覚えられなくても送れる。 */ } };
+  return {
+    isSent: (name, info) => typeof sent[name] === 'string' && sent[name] === stamp(info),
+    mark(name, info) { sent[name] = stamp(info); save(); },
+    unmark(name) { delete sent[name]; save(); },
+  };
+}

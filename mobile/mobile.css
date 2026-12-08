@@ -74,6 +74,11 @@ summary { min-height: 44px; padding: 10px 8px; line-height: 1.4; cursor: pointer
 .post-connection label { display: block; }
 .post-connection input { font-size: 16px; text-transform: uppercase; margin: 4px 8px 4px 0; }
 .post-connection button { min-height: 44px; padding: 8px 16px; }
+.post-sent-toggle { min-height: 44px; padding: 8px 16px; margin: 0 0 12px; }
+.post-sent-toggle[aria-pressed="true"] { background: #23765b; color: white; border-color: #23765b; }
+.post-empty { color: #5d6b63; margin: 0 0 12px; }
+.post-card.is-sent { border-style: dashed; background: #f4f6f2; }
+.post-sent-mark { color: #23765b; font-weight: bold; }
 .post-status { font-weight: bold; color: #23765b; }
 #update-banner { display: flex; gap: 8px; align-items: center; justify-content: space-between; background: #fff3c4; border: 1px solid #d9b43a; border-radius: 8px; padding: 6px 10px; }
 /* 編集時は時間を中央にまとめ、コマとつまみが同じ画面に収まる高さを残す。 */
