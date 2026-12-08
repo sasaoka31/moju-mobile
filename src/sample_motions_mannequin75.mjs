@@ -1,0 +1,96 @@
+import { MathUtils, Vector3 } from 'three';
+import { handShape } from './joint_presets.mjs';
+
+const attention = {
+  RightUpperArm: [0, 0, -3], LeftUpperArm: [0, 0, 3],
+  RightThumb1: [3, 0, 0], LeftThumb1: [3, 0, 0],
+  RightThumb2: [0, 0, -2], LeftThumb2: [0, 0, -2],
+};
+
+export function buildMannequin75SampleMotions(joints) {
+  const position = name => new Vector3().fromArray(joints.find(joint => joint.name === name).position);
+  const thigh = position('RightLowerLeg').sub(position('RightUpperLeg'));
+  const shin = position('RightFoot').sub(position('RightLowerLeg'));
+  const restAnkle = thigh.clone().add(shin);
+  const xAxis = new Vector3(1, 0, 0);
+
+  // GLB のつま先は +Z 側。腰と背骨の +X、下向きの腕と股の -X が前へ曲がる。
+  function groundedKey(t, pose, hip, knee) {
+    const foot = -hip - knee;
+    for (const side of ['Right', 'Left']) {
+      pose[side + 'UpperLeg'] = [hip, 0, 0];
+      pose[side + 'LowerLeg'] = [knee, 0, 0];
+      pose[side + 'Foot'] = [foot, 0, 0];
+    }
+    // 足首のワールド回転を相殺し、脚を曲げた分だけ腰を動かして両足を床の同じ場所に置く。
+    const ankle = thigh.clone().applyAxisAngle(xAxis, MathUtils.degToRad(hip))
+      .add(shin.clone().applyAxisAngle(xAxis, MathUtils.degToRad(hip + knee)));
+    return { t, pose: { ...attention, ...pose }, hips: [0, restAnkle.y - ankle.y, restAnkle.z - ankle.z] };
+  }
+
+  return [
+    {
+      name: 'SampleBow', label: '見本: おじぎ', duration: 2.5, loop: false, ease: 'ease',
+      keys: [[0, 0], [1, 1], [1.2, 1], [2.5, 0]].map(([t, bend]) => groundedKey(t, {
+        Spine: [30 * bend, 0, 0], Chest: [30 * bend, 0, 0],
+        Neck: [6 * bend, 0, 0], Head: [4 * bend, 0, 0],
+        RightUpperArm: [-54 * bend, 0, -3], LeftUpperArm: [-54 * bend, 0, 3],
+      }, -8 * bend, 0)),
+    },
+    {
+      name: 'SampleWave', label: '見本: 手をふる', duration: 3, loop: true, ease: 'ease',
+      keys: [[0, 0], [0.25, 28], [0.75, -28], [1.25, 28], [1.75, -28], [2.25, 28], [2.75, -28], [3, 0]]
+        .map(([t, wrist]) => ({ t, hips: [0, 0, 0], pose: {
+          ...attention, RightUpperArm: [-70, 0, -90], RightLowerArm: [-105, 0, 0],
+          RightHand: [wrist, 0, 0], Neck: [0, 0, 10],
+        } })),
+    },
+    {
+      name: 'SampleSquat', label: '見本: しゃがんで立つ', duration: 3, loop: false, ease: 'linear',
+      // 中間にも接地したキーを置き、角度と腰の高さを補間するときの足裏のずれを抑える。
+      keys: [[0, 0], [0.37, 0.16], [0.68, 0.42], [1, 0.72], [1.38, 1],
+        [1.62, 1], [1.97, 0.72], [2.32, 0.42], [2.66, 0.16], [3, 0]]
+        .map(([t, bend]) => groundedKey(t, {
+          Spine: [13 * bend, 0, 0], Chest: [9 * bend, 0, 0], Head: [-7 * bend, 0, 0],
+          RightUpperArm: [-64 * bend, 0, -3], LeftUpperArm: [-64 * bend, 0, 3],
+          RightLowerArm: [-12 * bend, 0, 0], LeftLowerArm: [-12 * bend, 0, 0],
+        }, -76 * bend, 104 * bend)),
+    },
+    samplePunch(),
+  ];
+
+  // 右ストレート: 構え → ため(右肩を引く)→ 一気に打つ → 少し伸び切る → 構えに戻る。
+  // 両手はグー。帯の速さ: ためはゆっくり、打つところは「一気に動いてから止まる」、戻りは「だんだん遅く」。
+  function samplePunch() {
+    const fists = { ...handShape('fist', 'Right'), ...handShape('fist', 'Left') };
+    const guard = {
+      RightUpperArm: [-45, 0, -10], RightLowerArm: [-125, 0, 0],
+      LeftUpperArm: [-55, 0, 12], LeftLowerArm: [-115, 0, 0],
+      Spine: [4, 0, 0], Chest: [4, 0, 0],
+    };
+    const stance = (t, upper, band = {}) => ({ ...groundedKey(t, { ...fists, ...guard, ...upper }, -18, 30), ...band });
+    return {
+      name: 'SamplePunch', label: '見本: 右ストレート', duration: 1.4, loop: false, ease: 'ease',
+      keys: [
+        stance(0, {}, { ease: 'ease', easeStrength: 0.5 }),
+        stance(0.45, { Spine: [5, -6, 0], Chest: [5, -12, 0], Head: [0, 8, 0],
+          RightUpperArm: [-38, 0, -12], RightLowerArm: [-132, 0, 0] }, { ease: 'snap', easeStrength: 0.8 }),
+        stance(0.57, { Spine: [6, 10, 0], Chest: [8, 22, 0], Head: [0, -14, 0],
+          RightUpperArm: [-88, 0, -3], RightLowerArm: [-6, 0, 0] }, { ease: 'linear' }),
+        stance(0.7, { Spine: [6, 12, 0], Chest: [8, 24, 0], Head: [0, -16, 0],
+          RightUpperArm: [-90, 0, -3], RightLowerArm: [-2, 0, 0] }, { ease: 'out', easeStrength: 0.6 }),
+        stance(1.1, {}),
+        stance(1.4, {}),
+      ],
+    };
+  }
+}
+
+/** 見本を足した印を読む。前の版の '1' は、最初の 3 つを足した印として読む。 */
+export function parseAddedSamples(text, legacy = ['SampleBow', 'SampleWave', 'SampleSquat']) {
+  if (text === '1') return [...legacy];
+  try {
+    const value = JSON.parse(text);
+    return Array.isArray(value) ? value.filter(name => typeof name === 'string') : [];
+  } catch { return []; }
+}

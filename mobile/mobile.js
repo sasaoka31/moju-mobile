@@ -13,7 +13,8 @@ import { clearArms } from '../src/arm_clearance.mjs';
 import { applyFingerPose, updateHelpers, setPose } from '../src/skin.mjs';
 import { exportGlb } from '../src/export_glb.mjs';
 import { writeSettingsFile, readSettingsFile } from '../src/settings_file.mjs';
-import { retargetCustomClips } from '../src/custom_motion.mjs';
+import { retargetCustomClips, normalizeCustomMotion } from '../src/custom_motion.mjs';
+import { buildMannequin75SampleMotions, parseAddedSamples } from '../src/sample_motions_mannequin75.mjs';
 import { createMobileMake } from './mobile_make.js';
 import { STANDARD_NAMES, MOBILE_IMPORTED_BODY, IMPORTED_HEIGHT_INFO, defaultState, normalizeState, serializeState,
   parseState, serializeBodySettings, applySettingsFile, motionGroups, exportNames, pageAddress } from './mobile_state.mjs';
@@ -115,6 +116,22 @@ export async function start() {
   const guard = task => { Promise.resolve().then(task).catch(showError); };
   function updateExportCount() {
     $('#export-count').textContent = `入る動き: ${exportNames(state, allNames).length} 個`;
+  }
+  // デッサン人形の見本の動き(パソコン版と同じ)を、まだ足していないものだけ足す。消した見本は戻さない。
+  const SAMPLES_ADDED_KEY = 'moju.mobile.samplesAdded';
+  function addSampleMotions(joints) {
+    let added = [];
+    try { added = parseAddedSamples(localStorage.getItem(SAMPLES_ADDED_KEY), []); } catch { /* 初めて。 */ }
+    const existing = new Set(state.custom.map(motion => motion.name));
+    const samples = buildMannequin75SampleMotions(joints)
+      .filter(motion => !existing.has(motion.name) && !added.includes(motion.name)).map(normalizeCustomMotion);
+    if (!samples.length) return;
+    state.custom.push(...samples);
+    try { localStorage.setItem(SAMPLES_ADDED_KEY, JSON.stringify([...added, ...samples.map(motion => motion.name)])); }
+    catch { /* 記憶できなくても、この画面では見本を使える。 */ }
+    refreshCatalog();
+    renderMotions();
+    remember(false);
   }
   function remember(invalidate = true) {
     if (invalidate) $('#export-size').textContent = 'ファイルの大きさ: 設定変更後の作成時に表示します';
@@ -381,6 +398,7 @@ export async function start() {
       throw error;
     }
     if (request !== bodyRequest) { disposeBody(nextBody); return; }
+    if (state.body === MOBILE_IMPORTED_BODY.id) addSampleMotions(nextBody.joints);
     loadingBody = false;
     const previous = context?.body;
     if (mixer) { mixer.stopAllAction(); mixer.uncacheRoot(previous.group); mixer = null; }
