@@ -65,6 +65,8 @@ export function createSentDrafts(storage = globalThis.localStorage) {
   const save = () => { try { storage?.setItem(SENT_DRAFTS_KEY, JSON.stringify(sent)); } catch { /* 覚えられなくても送れる。 */ } };
   return {
     isSent: (name, info) => typeof sent[name] === 'string' && sent[name] === stamp(info),
+    // 猛獣便から消すカード: この端末で送ったもの、または Claude が取り下げたもの(withdrawn)。
+    hidden(name, info) { return Boolean(info?.withdrawn) || this.isSent(name, info); },
     mark(name, info) { sent[name] = stamp(info); save(); },
     unmark(name) { delete sent[name]; save(); },
   };

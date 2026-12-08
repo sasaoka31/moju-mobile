@@ -673,9 +673,9 @@ export async function start() {
     };
     renderPostConnection(list, make);
     const drafts = Object.entries(SAMPLE_NOTES).sort(([, a], [, b]) => b.made.localeCompare(a.made));
-    const sentCount = drafts.filter(([name, info]) => sentDrafts.isSent(name, info)).length;
+    const sentCount = drafts.filter(([name, info]) => sentDrafts.hidden(name, info)).length;
     if (sentCount) {
-      const toggle = make('button', showSentDrafts ? '送った下書きを隠す' : `送った下書きも見る(${sentCount})`, 'post-sent-toggle');
+      const toggle = make('button', showSentDrafts ? 'しまった下書きを隠す' : `しまった下書きも見る(${sentCount})`, 'post-sent-toggle');
       toggle.type = 'button';
       toggle.setAttribute('aria-pressed', String(showSentDrafts));
       toggle.addEventListener('click', () => { showSentDrafts = !showSentDrafts; renderPost(); });
@@ -685,7 +685,7 @@ export async function start() {
       list.append(make('p', '今の下書きは全部送りました。Claude が作り直したり新しく作ったりすると、ここに出ます。', 'post-empty'));
     }
     for (const [name, info] of drafts) {
-      const wasSent = sentDrafts.isSent(name, info);
+      const wasSent = sentDrafts.hidden(name, info);
       if (wasSent && !showSentDrafts) continue;
       const motion = state.custom.find(item => item.name === name);
       const card = make('article', undefined, 'post-card');
@@ -694,7 +694,7 @@ export async function start() {
       const heading = make('h3', motion?.label ?? info.label);
       heading.append(make('small', ` ${info.made}`));
       card.append(heading, make('p', info.note));
-      if (wasSent) card.append(make('p', '送りました', 'post-sent-mark'));
+      if (wasSent) card.append(make('p', info.withdrawn ? `Claude が受け取り、取り下げました(${info.withdrawn})` : '送りました', 'post-sent-mark'));
       if (info.check.length) {
         card.append(make('p', '気になる所', 'post-check-title'));
         const checks = make('ul');
@@ -740,7 +740,7 @@ export async function start() {
           sentMemos[name] = memo.value;
           sentDrafts.mark(name, info);
           postScroll = true;
-          postStatus = `「${motion?.label ?? info.label}」へのメモを送りました。カードはしまいました(「送った下書きも見る」で出せます)。`;
+          postStatus = `「${motion?.label ?? info.label}」へのメモを送りました。カードはしまいました(「しまった下書きも見る」で出せます)。`;
         } catch (error) { postStatus = error.message; }
         renderPost();
       }));

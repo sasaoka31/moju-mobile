@@ -146,9 +146,10 @@ export function parseAddedSamples(text, legacy = ['SampleBow', 'SampleWave', 'Sa
   } catch { return []; }
 }
 
-/** Claude が作った動きの下書きの説明(スマホ版の「猛獣便」に出す)。made は作った日、check は Claude が気になっている所。 */
+/** Claude が作った動きの下書きの説明(スマホ版の「猛獣便」に出す)。made は作った日、check は Claude が気になっている所。
+ *  withdrawn は Claude が取り下げた日(答えを受け取った下書きは取り下げ、猛獣便のカードを消す。作り直したら withdrawn を消し made を新しくする)。 */
 export const SAMPLE_NOTES = Object.freeze({
-  SamplePunch: Object.freeze({ label: '見本: 右ストレート', made: '2026-12-08',
+  SamplePunch: Object.freeze({ label: '見本: 右ストレート', made: '2026-12-08', withdrawn: '2026-12-09',
     note: '構え → ため(右肩を引く) → 一気に打つ → 伸び切る → 構えに戻る。1.4 秒。両手はグー。12/08 直し: 打つときも左手は顔の前に残す。',
     check: Object.freeze(['足が両足そろった立ち方のままで、踏み込みがありません', '構えの拳が少し高いかもしれません']) }),
   SampleSquat: Object.freeze({ label: '見本: しゃがんで立つ', made: '2026-12-05',
