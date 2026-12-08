@@ -69,6 +69,12 @@ summary { min-height: 44px; padding: 10px 8px; line-height: 1.4; cursor: pointer
 .post-card button[aria-pressed="true"] { background: #23765b; color: white; border-color: #23765b; }
 .post-card label { display: block; margin-top: 4px; }
 .post-card textarea { box-sizing: border-box; width: 100%; font-size: 16px; }
+.post-connection { border: 1px dashed #9aa79f; border-radius: 8px; padding: 8px 12px; margin: 0 0 12px; }
+.post-connection p { margin: 0 0 6px; }
+.post-connection label { display: block; }
+.post-connection input { font-size: 16px; text-transform: uppercase; margin: 4px 8px 4px 0; }
+.post-connection button { min-height: 44px; padding: 8px 16px; }
+.post-status { font-weight: bold; color: #23765b; }
 #update-banner { display: flex; gap: 8px; align-items: center; justify-content: space-between; background: #fff3c4; border: 1px solid #d9b43a; border-radius: 8px; padding: 6px 10px; }
 /* 編集時は時間を中央にまとめ、コマとつまみが同じ画面に収まる高さを残す。 */
 main[data-tab="make"] { grid-template-rows: clamp(180px, 30dvh, 220px) 56px minmax(0, 1fr); }

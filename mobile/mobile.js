@@ -16,6 +16,7 @@ import { writeSettingsFile, readSettingsFile } from '../src/settings_file.mjs';
 import { retargetCustomClips, normalizeCustomMotion } from '../src/custom_motion.mjs';
 import { buildMannequin75SampleMotions, parseAddedSamples, SAMPLE_NOTES } from '../src/sample_motions_mannequin75.mjs';
 import { latestVersion, refreshIfNew } from './version_check.mjs';
+import { createPostRelay } from './post_relay.mjs';
 import { createMobileMake } from './mobile_make.js';
 import { STANDARD_NAMES, MOBILE_IMPORTED_BODY, IMPORTED_HEIGHT_INFO, defaultState, normalizeState, serializeState,
   parseState, serializeBodySettings, applySettingsFile, motionGroups, exportNames, pageAddress } from './mobile_state.mjs';
@@ -610,13 +611,49 @@ export async function start() {
   }
   $('#motion-search').addEventListener('input', filterMotions);
 
-  // 猛獣便: Claude が作った動きの下書きを並べる。押すと上で再生し、メモはこの端末に残す(送るしくみは準備中)。
+  // 猛獣便: Claude が作った動きの下書きを並べる。押すと上で再生し、メモは Claude へ送れる(怪獣便の中継の moju の箱)。
   const DRAFT_MEMO_KEY = 'moju.mobile.draftMemos';
   let draftMemos = {};
   try {
     const saved = JSON.parse(localStorage.getItem(DRAFT_MEMO_KEY));
     if (saved && typeof saved === 'object' && !Array.isArray(saved)) draftMemos = saved;
   } catch { /* 初めて。 */ }
+  const postRelay = createPostRelay();
+  let postStatus = '';
+  function renderPostConnection(list, make) {
+    const box = make('div', undefined, 'post-connection');
+    if (postRelay.paired()) {
+      box.append(make('p', 'パソコンの Claude と組んでいます。メモを書いて「Claude へ送る」を押すと届きます。'));
+      const forget = make('button', '組みを外す');
+      forget.type = 'button';
+      forget.addEventListener('click', () => { postRelay.forget(); postStatus = '組みを外しました。'; renderPost(); });
+      box.append(forget);
+    } else {
+      box.append(make('p', '送るには、パソコンの Claude に「組む番号を出して」と頼み、出た 8 文字をここに入れてください。'));
+      const label = make('label', '組む番号(8 文字)');
+      const input = make('input');
+      input.id = 'post-pair-code';
+      label.htmlFor = input.id;
+      Object.assign(input, { type: 'text', maxLength: 12, autocomplete: 'off', autocapitalize: 'characters', inputMode: 'text' });
+      const pair = make('button', '組む');
+      pair.type = 'button';
+      pair.addEventListener('click', () => guard(async () => {
+        pair.disabled = true;
+        try {
+          await postRelay.pair(input.value);
+          postStatus = '組めました。メモを Claude へ送れます。';
+        } catch (error) { postStatus = error.message; }
+        renderPost();
+      }));
+      box.append(label, input, pair);
+    }
+    if (postStatus) {
+      const status = make('p', postStatus, 'post-status');
+      status.setAttribute('role', 'status');
+      box.append(status);
+    }
+    list.append(box);
+  }
   function renderPost() {
     const list = $('#post-list');
     list.replaceChildren();
@@ -626,6 +663,7 @@ export async function start() {
       if (className) element.className = className;
       return element;
     };
+    renderPostConnection(list, make);
     const drafts = Object.entries(SAMPLE_NOTES).sort(([, a], [, b]) => b.made.localeCompare(a.made));
     for (const [name, info] of drafts) {
       const motion = state.custom.find(item => item.name === name);
@@ -667,7 +705,19 @@ export async function start() {
         draftMemos[name] = memo.value;
         try { localStorage.setItem(DRAFT_MEMO_KEY, JSON.stringify(draftMemos)); } catch { /* 覚えられなくても書ける。 */ }
       });
-      card.append(memoLabel, memo, make('small', 'Claude へ送るしくみは準備中です。メモはこの端末に残ります。'));
+      const send = make('button', 'Claude へ送る', 'post-send');
+      send.type = 'button';
+      send.disabled = !postRelay.paired();
+      send.addEventListener('click', () => guard(async () => {
+        if (!memo.value.trim()) { postStatus = 'メモを書いてから送ってください。'; renderPost(); return; }
+        send.disabled = true;
+        try {
+          await postRelay.send({ draft: name, label: motion?.label ?? info.label, memo: memo.value });
+          postStatus = `「${motion?.label ?? info.label}」へのメモを送りました。`;
+        } catch (error) { postStatus = error.message; }
+        renderPost();
+      }));
+      card.append(memoLabel, memo, send);
       list.append(card);
     }
   }

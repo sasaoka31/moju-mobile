@@ -1,0 +1,54 @@
+// 猛獣便: Moju のスマホ版から、怪獣便の中継(Kaiju の relay)の moju の箱へ答えを送る。
+//   ・組む: パソコンで出した 8 文字の番号を入れると、中継から合言葉をもらい、この端末に覚える
+//   ・同じ場所(sasaoka31.github.io)の Kaiju の Web 版で組んでいれば、その合言葉でも送れる
+//   ・パソコンの Claude は tools/moju_post.mjs で moju の箱を読む
+export const RELAY_URL = 'https://kaiju-bin-relay.ghost-volkeno-games.workers.dev';
+export const POST_TOKEN_KEY = 'moju.post.token';
+const KAIJU_TOKEN_KEY = 'kaiju.binRelay.token';
+const MEMO_LIMIT = 2000;
+
+/** 送る答えの形をそろえる(どの下書きに、どれを選び、何を書いたか)。 */
+export function makeAnswer({ draft, label = '', memo = '', choice = null, at = new Date().toISOString() } = {}) {
+  if (typeof draft !== 'string' || !draft) throw new Error('どの下書きへの答えか分かりません');
+  return { draft, label: String(label).slice(0, 80), memo: String(memo ?? '').slice(0, MEMO_LIMIT),
+    choice: typeof choice === 'string' && choice ? choice.slice(0, 40) : null, at };
+}
+
+export function createPostRelay({ url = RELAY_URL, fetcher = globalThis.fetch?.bind(globalThis),
+  storage = globalThis.localStorage } = {}) {
+  const read = key => { try { return storage?.getItem(key) || ''; } catch { return ''; } };
+  const token = () => read(POST_TOKEN_KEY) || read(KAIJU_TOKEN_KEY);
+  async function call(method, path, body, auth = true) {
+    const headers = {};
+    if (auth) headers.authorization = `Bearer ${token()}`;
+    if (body !== undefined) headers['content-type'] = 'application/json';
+    let response;
+    try {
+      response = await fetcher(url + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    } catch { throw new Error('中継につながりません(ネットを確かめてください)'); }
+    let data = null;
+    try { data = await response.json(); } catch { /* 中身なし */ }
+    if (response.status === 401 && auth) {
+      try { storage?.removeItem(POST_TOKEN_KEY); } catch { /* 覚えていなくてもよい */ }
+      throw new Error('パソコンとの組みが外れました。もう一度組んでください');
+    }
+    if (!response.ok) throw new Error(data?.error || `中継が ${response.status} を返しました`);
+    return data;
+  }
+  return {
+    paired: () => !!token(),
+    async pair(code, name = 'Moju スマホ') {
+      const clean = String(code ?? '').toUpperCase().replace(/[\s-]/g, '');
+      if (!/^[A-Z0-9]{8}$/.test(clean)) throw new Error('組む番号は 8 文字です');
+      const result = await call('POST', '/pair', { code: clean, name, app: 'moju' }, false);
+      if (!result?.token) throw new Error('組めませんでした');
+      try { storage?.setItem(POST_TOKEN_KEY, result.token); } catch { throw new Error('この端末には合言葉を覚えられません'); }
+      return result.device;
+    },
+    async send(answer) {
+      if (!token()) throw new Error('まだパソコンと組んでいません');
+      return call('POST', '/send', { box: 'moju', kind: 'moju-answer', body: makeAnswer(answer) });
+    },
+    forget() { try { storage?.removeItem(POST_TOKEN_KEY); } catch { /* 覚えていなくてもよい */ } },
+  };
+}

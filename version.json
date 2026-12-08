@@ -1,9 +1,9 @@
 {
-  "builtAt": "2026-12-08T10:42:40.803Z",
-  "commit": "bd2e542",
+  "builtAt": "2026-12-08T12:08:32.695Z",
+  "commit": "dc1186e",
   "dirty": false,
-  "hash": "05e0e671d40a2870906ecd345fe865e181561e9ff048be49cbece9140a541611",
-  "files": 48,
+  "hash": "40833bec0ab58bac1f6e471c5e6f583d16b0b8b010679a01fb4793da47c6caea",
+  "files": 49,
   "paths": [
     ".nojekyll",
     "assets/bodies/imported/mannequin75.glb",
@@ -16,6 +16,7 @@
     "mobile/mobile.js",
     "mobile/mobile_make.js",
     "mobile/mobile_state.mjs",
+    "mobile/post_relay.mjs",
     "mobile/version_check.mjs",
     "src/arm_clearance.mjs",
     "src/body_uv.mjs",
