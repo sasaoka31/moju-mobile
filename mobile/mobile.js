@@ -14,7 +14,7 @@ import { applyFingerPose, updateHelpers, setPose } from '../src/skin.mjs';
 import { exportGlb } from '../src/export_glb.mjs';
 import { writeSettingsFile, readSettingsFile } from '../src/settings_file.mjs';
 import { retargetCustomClips, normalizeCustomMotion } from '../src/custom_motion.mjs';
-import { buildMannequin75SampleMotions, parseAddedSamples, SAMPLE_NOTES } from '../src/sample_motions_mannequin75.mjs';
+import { buildMannequin75SampleMotions, parseAddedSamples, refreshSamples, SAMPLE_NOTES } from '../src/sample_motions_mannequin75.mjs';
 import { latestVersion, refreshIfNew } from './version_check.mjs';
 import { createPostRelay, createSentDrafts } from './post_relay.mjs';
 import { createMobileMake } from './mobile_make.js';
@@ -121,13 +121,26 @@ export async function start() {
   }
   // デッサン人形の見本の動き(パソコン版と同じ)を、まだ足していないものだけ足す。消した見本は戻さない。
   const SAMPLES_ADDED_KEY = 'moju.mobile.samplesAdded';
+  const SAMPLES_VERSION_KEY = 'moju.mobile.samplesVersion';
   function addSampleMotions(joints) {
     let added = [];
     try { added = parseAddedSamples(localStorage.getItem(SAMPLES_ADDED_KEY), []); } catch { /* 初めて。 */ }
     const existing = new Set(state.custom.map(motion => motion.name));
+    // Claude が作り直した見本は、入っている古い見本と入れ替える(猛獣便で直した版を見られるように)。
+    let versions = {};
+    try {
+      const saved = JSON.parse(localStorage.getItem(SAMPLES_VERSION_KEY));
+      if (saved && typeof saved === 'object' && !Array.isArray(saved)) versions = saved;
+    } catch { /* 初めて。 */ }
+    const refreshed = refreshSamples(state.custom, buildMannequin75SampleMotions(joints).map(normalizeCustomMotion), versions);
+    state.custom.splice(0, state.custom.length, ...refreshed.custom);
+    try { localStorage.setItem(SAMPLES_VERSION_KEY, JSON.stringify(refreshed.versions)); } catch { /* 覚えられなくても動く。 */ }
     const samples = buildMannequin75SampleMotions(joints)
       .filter(motion => !existing.has(motion.name) && !added.includes(motion.name)).map(normalizeCustomMotion);
-    if (!samples.length) return;
+    if (!samples.length) {
+      if (refreshed.replaced) { refreshCatalog(); renderMotions(); remember(false); }
+      return;
+    }
     state.custom.push(...samples);
     try { localStorage.setItem(SAMPLES_ADDED_KEY, JSON.stringify([...added, ...samples.map(motion => motion.name)])); }
     catch { /* 記憶できなくても、この画面では見本を使える。 */ }

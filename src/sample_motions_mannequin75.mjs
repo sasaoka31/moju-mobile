@@ -34,13 +34,71 @@ export function buildMannequin75SampleMotions(joints) {
     return { t, pose: { ...attention, ...pose }, hips: [0, restAnkle.y - ankle.y, restAnkle.z - ankle.z] };
   }
 
+  // 関節の角度から、ある関節に付いた点(その関節から見た、気をつけのときのずれ)の場所を出す。
+  const byJoint = new Map(joints.map(joint => [joint.name, joint]));
+  function pointOn(pose, name, local = [0, 0, 0]) {
+    const chain = [];
+    for (let joint = byJoint.get(name); joint; joint = joint.parent ? byJoint.get(joint.parent) : null) chain.unshift(joint);
+    const matrix = new Matrix4();
+    let previous = null;
+    for (const joint of chain) {
+      const offset = new Vector3().fromArray(joint.position);
+      if (previous) offset.sub(new Vector3().fromArray(previous.position));
+      const angles = pose[joint.name] ?? [0, 0, 0];
+      matrix.multiply(new Matrix4().compose(offset,
+        new Quaternion().setFromEuler(new Euler(...angles.map(MathUtils.degToRad), 'XYZ')), new Vector3(1, 1, 1)));
+      previous = joint;
+    }
+    return new Vector3().fromArray(local).applyMatrix4(matrix);
+  }
+  // 肩の前後・横とひじの曲げだけを、曲がる範囲の中で少しずつ動かして、手首を target に近づける(腕はねじらない)。
+  function reachHand(side, start, target) {
+    const free = [[side + 'UpperArm', 0], [side + 'UpperArm', 2], [side + 'LowerArm', 0]];
+    let pose = { ...start, [side + 'UpperArm']: [...(start[side + 'UpperArm'] ?? [0, 0, 0])],
+      [side + 'LowerArm']: [...(start[side + 'LowerArm'] ?? [0, 0, 0])] };
+    let best = pointOn(pose, side + 'Hand').distanceTo(target);
+    for (let step = 16; step >= 0.1; step /= 2) {
+      for (let improved = true; improved;) {
+        improved = false;
+        for (const [name, axis] of free) {
+          const [min, max] = SAMPLE_LIMITS[name][['x', 'y', 'z'][axis]];
+          for (const direction of [1, -1]) {
+            const value = Math.round(MathUtils.clamp(pose[name][axis] + direction * step, min, max) * 10) / 10;
+            if (value === pose[name][axis]) continue;
+            const trial = { ...pose, [name]: [...pose[name]] };
+            trial[name][axis] = value;
+            const distance = pointOn(trial, side + 'Hand').distanceTo(target);
+            if (distance < best - 1e-7) { pose = trial; best = distance; improved = true; }
+          }
+        }
+      }
+    }
+    return pose;
+  }
+  // おじぎ(決まり帳): 両手は太ももの横に付けたまま、腰と背骨に合わせて腕も曲げる。
+  // 気をつけの手首の場所を太ももに付いた点として覚え、深く曲げるほど太ももに沿って 8cm まで下へ滑らせ、そこへ手首を届かせる。
+  function bowKey(t, bend, upper, hip, knee) {
+    let pose = { ...attention, ...upper };
+    for (const side of ['Right', 'Left']) {
+      pose[side + 'UpperLeg'] = [hip, 0, 0];
+      pose[side + 'LowerLeg'] = [knee, 0, 0];
+    }
+    for (const side of ['Right', 'Left']) {
+      const leg = position(side + 'UpperLeg');
+      const down = position(side + 'LowerLeg').sub(leg).normalize();
+      const local = pointOn(attention, side + 'Hand').sub(leg).addScaledVector(down, 0.08 * bend);
+      pose = reachHand(side, pose, pointOn(pose, side + 'UpperLeg', local.toArray()));
+    }
+    return groundedKey(t, pose, hip, knee);
+  }
+
   return [
     {
       name: 'SampleBow', label: '見本: おじぎ', duration: 2.5, loop: false, ease: 'ease',
-      keys: [[0, 0], [1, 1], [1.2, 1], [2.5, 0]].map(([t, bend]) => groundedKey(t, {
+      keys: [[0, 0], [1, 1], [1.2, 1], [2.5, 0]].map(([t, bend]) => bowKey(t, bend, {
         Spine: [30 * bend, 0, 0], Chest: [30 * bend, 0, 0],
         Neck: [6 * bend, 0, 0], Head: [4 * bend, 0, 0],
-        RightUpperArm: [-54 * bend, 0, -3], LeftUpperArm: [-54 * bend, 0, 3],
+        // 腕は bowKey が、手首を太ももの横に付けたまま決める。
       }, -8 * bend, 0)),
     },
     {
@@ -158,7 +216,27 @@ export const SAMPLE_NOTES = Object.freeze({
   SampleWave: Object.freeze({ label: '見本: 手をふる', made: '2026-12-05',
     note: '右腕を肩より上に上げ、ひじを曲げて手首を左右に 3 回ふる。3 秒でくり返す。',
     check: Object.freeze([]) }),
-  SampleBow: Object.freeze({ label: '見本: おじぎ', made: '2026-12-05',
-    note: '気をつけ → 腰と背骨を曲げて深くおじぎ → ゆっくり気をつけに戻る。2.5 秒。',
+  SampleBow: Object.freeze({ label: '見本: おじぎ', made: '2026-12-09',
+    note: '気をつけ → 腰と背骨を曲げて深くおじぎ → ゆっくり気をつけに戻る。2.5 秒。12/09 直し: 両手を太ももの横に付けたまま、腰と背骨に合わせて腕も曲げる(手は太ももに沿って少し下へ滑る)。手を前で重ねる形がよければ教えてください。',
     check: Object.freeze([]) }),
 });
+
+/** 見本の版の印(作った日と説明)。Claude が作り直すと変わる。 */
+export function sampleStamp(name) {
+  const info = SAMPLE_NOTES[name];
+  return info ? `${info.made}|${info.note}` : '';
+}
+
+/** 入っている見本のうち、Claude が作り直したもの(覚えた印と違うもの)を新しい見本に入れ替える。消した見本は戻さない。 */
+export function refreshSamples(custom, samples, versions = {}) {
+  const next = { ...versions };
+  let replaced = 0;
+  const list = custom.map(motion => {
+    const sample = samples.find(item => item.name === motion.name);
+    if (!sample || next[motion.name] === sampleStamp(motion.name)) return motion;
+    replaced++;
+    return sample;
+  });
+  for (const sample of samples) next[sample.name] = sampleStamp(sample.name);
+  return { custom: list, versions: next, replaced };
+}
