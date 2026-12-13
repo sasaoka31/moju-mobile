@@ -16,6 +16,7 @@ import { writeSettingsFile, readSettingsFile } from '../src/settings_file.mjs';
 import { retargetCustomClips, normalizeCustomMotion } from '../src/custom_motion.mjs';
 import { buildMannequin75SampleMotions, buildMannequin75CompareClip, COMPARE_SETS,
   parseAddedSamples, refreshSamples, SAMPLE_NOTES } from '../src/sample_motions_mannequin75.mjs';
+import { createCompareHold } from '../src/compare_hold.mjs';
 import { latestVersion, refreshIfNew } from './version_check.mjs';
 import { createPostRelay, createSentDrafts, createCompareFeedback, compareDraft, COMPARE_NONE, COMPARE_MEMO_LIMIT } from './post_relay.mjs';
 import { createMobileMake } from './mobile_make.js';
@@ -230,6 +231,13 @@ export async function start(runningVersion) {
   let context, mixer, activeClip, makeEditor;
   let playing = true, time = 0, selectionRequest = 0, editingMotion = null;
   let activeCompare = null;
+  // 見比べる間だけ右手に出す棒。別の動き・別の体・ほかのタブに替えたら消す(書き出しは別に作る体で行うので混ざらない)。
+  const compareHold = createCompareHold({ getBody: () => context?.body });
+  function syncHold() {
+    const set = activeCompare && COMPARE_SETS.find(item => item.id === activeCompare.id);
+    if (set?.hold && $('main').dataset.tab === 'post' && canCompare()) compareHold.show(set);
+    else compareHold.clear();
+  }
   let bodyRequest = 0, loadingBody = false, importedScene, importedRig, rigHeight;
   let quaterniusPromise = null, quaterniusRetargeter = null, quaterniusDetails, quaterniusContent;
   let quaterniusRowsShown = false;
@@ -381,6 +389,7 @@ export async function start(runningVersion) {
   }
   async function selectMotion(name, restart = true) {
     activeCompare = null;
+    compareHold.clear();
     editingMotion = null;
     const request = ++selectionRequest;
     const target = context;
@@ -414,6 +423,7 @@ export async function start(runningVersion) {
     ++selectionRequest;
     loadingBody = true;
     activeCompare = null;
+    compareHold.clear();
     clearError();
     makeEditor.setActive(false);
     editingMotion = null;
@@ -709,10 +719,11 @@ export async function start(runningVersion) {
     card.dataset.draft = compareDraft(set);
     if (hidden) card.classList.add('is-sent');
     card.append(make('h3', `比べる · ${set.title}`), make('p', set.question));
+    if (set.note) card.append(make('p', set.note));
     if (hidden) card.append(make('p', set.withdrawn ? '取り下げられました。' : '送りました。', 'post-sent-mark'));
     const ready = canCompare();
     if (!ready) card.append(make('p', loadingBody && state.body === MOBILE_IMPORTED_BODY.id
-      ? 'デッサン人形を読み込んでいます。' : '「体」でデッサン人形を選ぶと見比べられます。'));
+      ? 'デッサン人形を読み込んでいます。' : '「素体」でデッサン人形を選ぶと見比べられます。'));
     const viewing = activeCompare?.id === set.id ? activeCompare.key : null;
     const buttons = make('div', undefined, 'post-compare-buttons');
     const optionText = option => `${option.key} ${option.label}`;
@@ -732,6 +743,7 @@ export async function start(runningVersion) {
         for (const button of rowButtons.values()) button.setAttribute('aria-pressed', 'false');
         playClip(clip, `${set.title} · ${optionText(option)}`, activeCompare ? time : 0);
         activeCompare = { id: set.id, key: option.key };
+        syncHold();
         renderPost();
         document.getElementById(play.id)?.focus({ preventScroll: true });
       }));
@@ -806,7 +818,8 @@ export async function start(runningVersion) {
       return element;
     };
     renderPostConnection(list, make);
-    for (const set of COMPARE_SETS) renderCompareCard(list, make, set);
+    // 先頭に置く組(pinned)を先に出す。並べ替えても元の一覧(COMPARE_SETS)は変えない。
+    for (const set of [...COMPARE_SETS].sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned))) renderCompareCard(list, make, set);
     const drafts = Object.entries(SAMPLE_NOTES).sort(([, a], [, b]) => b.made.localeCompare(a.made));
     const sentCount = drafts.filter(([name, info]) => sentDrafts.hidden(name, info)).length +
       COMPARE_SETS.filter(compareFeedback.hidden).length;
@@ -897,6 +910,7 @@ export async function start(runningVersion) {
       $(`#tab-${tab}`).tabIndex = tab === name ? 0 : -1;
     }
     makeEditor?.setActive(canEditPose());
+    syncHold();
     if (name !== 'make' && editingMotion) guard(() => selectMotion(state.selectedMotion, false));
     if (name === 'post') renderPost();
     $('#panels').scrollTop = 0;
@@ -1037,6 +1051,7 @@ export async function start(runningVersion) {
       if (!canEditPose()) return;
       ++selectionRequest;
       activeCompare = null;
+      compareHold.clear();
       playing = false;
       if (mixer) { mixer.stopAllAction(); mixer.uncacheRoot(context.body.group); mixer = null; }
       activeClip = null; editingMotion = motion; time = poseTime;
