@@ -71,3 +71,51 @@ export function createSentDrafts(storage = globalThis.localStorage) {
     unmark(name) { delete sent[name]; save(); },
   };
 }
+
+export const COMPARE_MEMO_KEY = 'moju.mobile.compareFeedback';
+export const COMPARE_MEMO_LIMIT = MEMO_LIMIT - 100;
+export const COMPARE_NONE = 'none';
+export const compareDraft = set => `compare:${set.id}`;
+const compareRevision = set => ({ made: set.made, note: set.question, withdrawn: set.withdrawn });
+
+export function createCompareFeedback(relay, sentDrafts, storage = globalThis.localStorage) {
+  let saved = {};
+  try {
+    const data = JSON.parse(storage?.getItem(COMPARE_MEMO_KEY) ?? 'null');
+    if (data && typeof data === 'object' && !Array.isArray(data)) saved = data;
+  } catch { /* 初めて。 */ }
+  const sending = new Set();
+  const read = set => {
+    const { choice, memo } = saved[compareDraft(set)] ?? {};
+    return {
+      choice: choice === COMPARE_NONE || set.options.some(option => option.key === choice) ? choice : null,
+      memo: typeof memo === 'string' ? memo.slice(0, COMPARE_MEMO_LIMIT) : '',
+    };
+  };
+  const hidden = set => sentDrafts.hidden(compareDraft(set), compareRevision(set));
+  const canSend = set => {
+    const { choice, memo } = read(set);
+    return relay.paired() && !hidden(set) && !sending.has(set.id) && !!choice &&
+      (choice !== COMPARE_NONE || !!memo.trim());
+  };
+  return {
+    read, hidden, canSend,
+    update(set, change) {
+      saved[compareDraft(set)] = { ...read(set), ...change };
+      try { storage?.setItem(COMPARE_MEMO_KEY, JSON.stringify(saved)); } catch { /* 書き続けられる。 */ }
+    },
+    async send(set) {
+      if (!canSend(set)) return false;
+      const { choice, memo } = read(set);
+      const option = set.options.find(item => item.key === choice);
+      const selected = option ? `${option.key} ${option.label}` : 'どれも違う';
+      const draft = compareDraft(set);
+      sending.add(set.id);
+      try {
+        await relay.send({ draft, label: set.title, memo: `選んだ: ${selected}\n${memo}` });
+        sentDrafts.mark(draft, compareRevision(set));
+        return true;
+      } finally { sending.delete(set.id); }
+    },
+  };
+}

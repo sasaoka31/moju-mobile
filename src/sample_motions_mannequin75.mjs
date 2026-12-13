@@ -1,4 +1,5 @@
-import { Euler, MathUtils, Matrix4, Quaternion, Vector3 } from 'three';
+import { Euler, MathUtils, Matrix4, Quaternion, QuaternionKeyframeTrack, Vector3, VectorKeyframeTrack } from 'three';
+import { buildCustomClip } from './custom_motion.mjs';
 import { DEFAULT_LIMITS, limitsFor } from './joint_limits.mjs';
 import { MANNEQUIN75_LIMITS } from './limits_mannequin75.mjs';
 
@@ -13,15 +14,25 @@ const attention = {
   RightThumb2: [0, 0, -2], LeftThumb2: [0, 0, -2],
 };
 
-export function buildMannequin75SampleMotions(joints) {
-  const position = name => new Vector3().fromArray(joints.find(joint => joint.name === name).position);
-  const thigh = position('RightLowerLeg').sub(position('RightUpperLeg'));
-  const shin = position('RightFoot').sub(position('RightLowerLeg'));
+const xAxis = new Vector3(1, 0, 0);
+function legSegments(joints, side) {
+  const position = name => new Vector3().fromArray(joints.find(joint => joint.name === side + name).position);
+  return {
+    thigh: position('LowerLeg').sub(position('UpperLeg')),
+    shin: position('Foot').sub(position('LowerLeg')),
+  };
+}
+function bentAnkle({ thigh, shin }, hip, knee) {
+  return thigh.clone().applyAxisAngle(xAxis, MathUtils.degToRad(hip))
+    .add(shin.clone().applyAxisAngle(xAxis, MathUtils.degToRad(hip + knee)));
+}
+function groundLegs(joints) {
+  const rightLeg = legSegments(joints, 'Right');
+  const { thigh, shin } = rightLeg;
   const restAnkle = thigh.clone().add(shin);
-  const xAxis = new Vector3(1, 0, 0);
 
   // GLB のつま先は +Z 側。腰と背骨の +X、下向きの腕と股の -X が前へ曲がる。
-  function groundedKey(t, pose, hip, knee) {
+  return (t, pose, hip, knee) => {
     const foot = -hip - knee;
     for (const side of ['Right', 'Left']) {
       pose[side + 'UpperLeg'] = [hip, 0, 0];
@@ -29,13 +40,16 @@ export function buildMannequin75SampleMotions(joints) {
       pose[side + 'Foot'] = [foot, 0, 0];
     }
     // 足首のワールド回転を相殺し、脚を曲げた分だけ腰を動かして両足を床の同じ場所に置く。
-    const ankle = thigh.clone().applyAxisAngle(xAxis, MathUtils.degToRad(hip))
-      .add(shin.clone().applyAxisAngle(xAxis, MathUtils.degToRad(hip + knee)));
+    const ankle = bentAnkle(rightLeg, hip, knee);
     return { t, pose: { ...attention, ...pose }, hips: [0, restAnkle.y - ankle.y, restAnkle.z - ankle.z] };
-  }
+  };
+}
 
+export function buildMannequin75SampleMotions(joints) {
+  const groundedKey = groundLegs(joints);
   // 関節の角度から、ある関節に付いた点(その関節から見た、気をつけのときのずれ)の場所を出す。
   const byJoint = new Map(joints.map(joint => [joint.name, joint]));
+  const position = name => new Vector3().fromArray(byJoint.get(name).position);
   function pointOn(pose, name, local = [0, 0, 0]) {
     const chain = [];
     for (let joint = byJoint.get(name); joint; joint = joint.parent ? byJoint.get(joint.parent) : null) chain.unshift(joint);
@@ -120,79 +134,159 @@ export function buildMannequin75SampleMotions(joints) {
           RightLowerArm: [-12 * bend, 0, 0], LeftLowerArm: [-12 * bend, 0, 0],
         }, -76 * bend, 104 * bend)),
     },
-    samplePunch(),
+    samplePunch(joints, groundedKey),
   ];
+}
 
-  // 右ストレート: 構え → ため(右肩を引く)→ 一気に打つ → 少し伸び切る → 構えに戻る。
-  // 両手はグー。帯の速さ: ためはゆっくり、打つところは「一気に動いてから止まる」、戻りは「だんだん遅く」。
-  function samplePunch() {
-    const fists = { ...handShape('fist', 'Right'), ...handShape('fist', 'Left') };
-    const guard = {
-      RightUpperArm: [-45, 0, -10], RightLowerArm: [-125, 0, 0],
-      LeftUpperArm: [-55, 0, 12], LeftLowerArm: [-115, 0, 0],
-      Spine: [4, 0, 0], Chest: [4, 0, 0],
-    };
-    // 決まり帳: 打たない方の手は顔の前に残す。胸と腰をひねっても左手首が構えの場所から動かないように、
-    // 左腕(肩・ひじ)の角度を、曲がる範囲の中で少しずつ動かして探す。
-    const byName = new Map(joints.map(joint => [joint.name, joint]));
-    const handPosition = pose => {
-      const chain = [];
-      for (let joint = byName.get('LeftHand'); joint; joint = joint.parent ? byName.get(joint.parent) : null) chain.unshift(joint);
-      const matrix = new Matrix4();
-      let previous = null;
-      for (const joint of chain) {
-        const offset = new Vector3().fromArray(joint.position);
-        if (previous) offset.sub(new Vector3().fromArray(previous.position));
-        const angles = pose[joint.name] ?? [0, 0, 0];
-        matrix.multiply(new Matrix4().compose(offset,
-          new Quaternion().setFromEuler(new Euler(...angles.map(MathUtils.degToRad), 'XYZ')), new Vector3(1, 1, 1)));
-        previous = joint;
-      }
-      return new Vector3().setFromMatrixPosition(matrix);
-    };
-    const free = [['LeftUpperArm', 0], ['LeftUpperArm', 1], ['LeftUpperArm', 2], ['LeftLowerArm', 0], ['LeftLowerArm', 1]];
-    const holdLeftHand = (start, target) => {
-      let pose = { ...start, LeftUpperArm: [...start.LeftUpperArm], LeftLowerArm: [...start.LeftLowerArm] };
-      let best = handPosition(pose).distanceTo(target);
-      for (let step = 16; step >= 0.1; step /= 2) {
-        for (let improved = true; improved;) {
-          improved = false;
-          for (const [name, axis] of free) {
-            const [min, max] = SAMPLE_LIMITS[name][['x', 'y', 'z'][axis]];
-            for (const direction of [1, -1]) {
-              const value = Math.round(MathUtils.clamp(pose[name][axis] + direction * step, min, max) * 10) / 10;
-              if (value === pose[name][axis]) continue;
-              const trial = { ...pose, [name]: [...pose[name]] };
-              trial[name][axis] = value;
-              const distance = handPosition(trial).distanceTo(target);
-              if (distance < best - 1e-7) { pose = trial; best = distance; improved = true; }
-            }
+// 右ストレート: 構え → ため(右肩を引く)→ 一気に打つ → 少し伸び切る → 構えに戻る。
+// 両手はグー。帯の速さ: ためはゆっくり、打つところは「一気に動いてから止まる」、戻りは「だんだん遅く」。
+function samplePunch(joints, groundedKey) {
+  const fists = { ...handShape('fist', 'Right'), ...handShape('fist', 'Left') };
+  const guard = {
+    RightUpperArm: [-45, 0, -10], RightLowerArm: [-125, 0, 0],
+    LeftUpperArm: [-55, 0, 12], LeftLowerArm: [-115, 0, 0],
+    Spine: [4, 0, 0], Chest: [4, 0, 0],
+  };
+  // 決まり帳: 打たない方の手は顔の前に残す。胸と腰をひねっても左手首が構えの場所から動かないように、
+  // 左腕(肩・ひじ)の角度を、曲がる範囲の中で少しずつ動かして探す。
+  const byName = new Map(joints.map(joint => [joint.name, joint]));
+  const handPosition = pose => {
+    const chain = [];
+    for (let joint = byName.get('LeftHand'); joint; joint = joint.parent ? byName.get(joint.parent) : null) chain.unshift(joint);
+    const matrix = new Matrix4();
+    let previous = null;
+    for (const joint of chain) {
+      const offset = new Vector3().fromArray(joint.position);
+      if (previous) offset.sub(new Vector3().fromArray(previous.position));
+      const angles = pose[joint.name] ?? [0, 0, 0];
+      matrix.multiply(new Matrix4().compose(offset,
+        new Quaternion().setFromEuler(new Euler(...angles.map(MathUtils.degToRad), 'XYZ')), new Vector3(1, 1, 1)));
+      previous = joint;
+    }
+    return new Vector3().setFromMatrixPosition(matrix);
+  };
+  const free = [['LeftUpperArm', 0], ['LeftUpperArm', 1], ['LeftUpperArm', 2], ['LeftLowerArm', 0], ['LeftLowerArm', 1]];
+  const holdLeftHand = (start, target) => {
+    let pose = { ...start, LeftUpperArm: [...start.LeftUpperArm], LeftLowerArm: [...start.LeftLowerArm] };
+    let best = handPosition(pose).distanceTo(target);
+    for (let step = 16; step >= 0.1; step /= 2) {
+      for (let improved = true; improved;) {
+        improved = false;
+        for (const [name, axis] of free) {
+          const [min, max] = SAMPLE_LIMITS[name][['x', 'y', 'z'][axis]];
+          for (const direction of [1, -1]) {
+            const value = Math.round(MathUtils.clamp(pose[name][axis] + direction * step, min, max) * 10) / 10;
+            if (value === pose[name][axis]) continue;
+            const trial = { ...pose, [name]: [...pose[name]] };
+            trial[name][axis] = value;
+            const distance = handPosition(trial).distanceTo(target);
+            if (distance < best - 1e-7) { pose = trial; best = distance; improved = true; }
           }
         }
       }
-      return pose;
-    };
-    const guardHand = handPosition({ ...fists, ...guard });
-    const stance = (t, upper, band = {}) => {
-      let pose = { ...fists, ...guard, ...upper };
-      if (!upper.LeftUpperArm) pose = holdLeftHand(pose, guardHand);
-      return { ...groundedKey(t, pose, -18, 30), ...band };
-    };
-    return {
-      name: 'SamplePunch', label: '見本: 右ストレート', duration: 1.4, loop: false, ease: 'ease',
-      keys: [
-        stance(0, {}, { ease: 'ease', easeStrength: 0.5 }),
-        stance(0.45, { Spine: [5, -6, 0], Chest: [5, -12, 0], Head: [0, 8, 0],
-          RightUpperArm: [-38, 0, -12], RightLowerArm: [-132, 0, 0] }, { ease: 'snap', easeStrength: 0.8 }),
-        stance(0.57, { Spine: [6, 10, 0], Chest: [8, 22, 0], Head: [0, -14, 0],
-          RightUpperArm: [-88, 0, -3], RightLowerArm: [-6, 0, 0] }, { ease: 'linear' }),
-        stance(0.7, { Spine: [6, 12, 0], Chest: [8, 24, 0], Head: [0, -16, 0],
-          RightUpperArm: [-90, 0, -3], RightLowerArm: [-2, 0, 0] }, { ease: 'out', easeStrength: 0.6 }),
-        stance(1.1, {}),
-        stance(1.4, {}),
-      ],
-    };
+    }
+    return pose;
+  };
+  const guardHand = handPosition({ ...fists, ...guard });
+  const stance = (t, upper, band = {}) => {
+    let pose = { ...fists, ...guard, ...upper };
+    if (!upper.LeftUpperArm) pose = holdLeftHand(pose, guardHand);
+    return { ...groundedKey(t, pose, -18, 30), ...band };
+  };
+  return {
+    name: 'SamplePunch', label: '見本: 右ストレート', duration: 1.4, loop: false, ease: 'ease',
+    keys: [
+      stance(0, {}, { ease: 'ease', easeStrength: 0.5 }),
+      stance(0.45, { Spine: [5, -6, 0], Chest: [5, -12, 0], Head: [0, 8, 0],
+        RightUpperArm: [-38, 0, -12], RightLowerArm: [-132, 0, 0] }, { ease: 'snap', easeStrength: 0.8 }),
+      stance(0.57, { Spine: [6, 10, 0], Chest: [8, 22, 0], Head: [0, -14, 0],
+        RightUpperArm: [-88, 0, -3], RightLowerArm: [-6, 0, 0] }, { ease: 'linear' }),
+      stance(0.7, { Spine: [6, 12, 0], Chest: [8, 24, 0], Head: [0, -16, 0],
+        RightUpperArm: [-90, 0, -3], RightLowerArm: [-2, 0, 0] }, { ease: 'out', easeStrength: 0.6 }),
+      stance(1.1, {}),
+      stance(1.4, {}),
+    ],
+  };
+}
+
+const compareDefinitions = [
+  {
+    id: 'punch-step', title: '右ストレートの踏み込み', question: 'どの踏み込みが近いですか？',
+    made: '2026-12-13', buildClip: punchStepClip,
+    options: Object.freeze([
+      Object.freeze({ key: 'A', label: 'なし', name: 'ComparePunchNoStep', note: '左足を動かさない。' }),
+      Object.freeze({ key: 'B', label: '小さく', name: 'ComparePunchSmallStep', note: '左足を約15cm前に出す。' }),
+      Object.freeze({ key: 'C', label: '大きく', name: 'ComparePunchLargeStep', note: '左足を約35cm前に出す。' }),
+    ]),
+  },
+];
+export const COMPARE_SETS = Object.freeze(compareDefinitions.map(({ buildClip, ...set }) => Object.freeze(set)));
+
+const punchDistances = { A: 0, B: 0.15, C: 0.35 };
+const legJointNames = ['UpperLeg', 'LowerLeg', 'Foot'];
+
+// 脚の横幅は変えず、横から見た股・ひざ・足首の三角形を解く。
+function anglesForAnkle({ thigh, shin }, ankle) {
+  const a = Math.hypot(thigh.y, thigh.z), b = Math.hypot(shin.y, shin.z);
+  const bend = Math.acos(MathUtils.clamp((ankle.y ** 2 + ankle.z ** 2 - a ** 2 - b ** 2) / (2 * a * b), -1, 1));
+  const angle = point => Math.atan2(-point.z, -point.y);
+  const hip = angle(ankle) - Math.atan2(b * Math.sin(bend), a + b * Math.cos(bend)) - angle(thigh);
+  const knee = bend - (angle(shin) - angle(thigh));
+  return [hip, knee].map(MathUtils.radToDeg);
+}
+
+function punchStepClip(body, option, height) {
+  const { joints, rig } = body;
+  const motion = samplePunch(joints, groundLegs(joints));
+  motion.name = option.name;
+  const base = buildCustomClip(rig?.prepareCustomMotion(motion) ?? motion, body);
+  const size = height / 1.7;
+  // 短い脚でも関節の曲がりを保てるよう、標準より小さい体では歩幅も縮める。
+  const distance = punchDistances[option.key] * Math.min(1, size);
+  if (distance) {
+    const right = legSegments(joints, 'Right'), left = legSegments(joints, 'Left');
+    const stance = motion.keys[0];
+    const [baseHip] = stance.pose.RightUpperLeg, [baseKnee] = stance.pose.RightLowerLeg;
+    const rightAnkle = bentAnkle(right, baseHip, baseKnee);
+    const leftAnkle = bentAnkle(left, baseHip, baseKnee);
+    const hips = base.tracks.find(track => track.name === 'Hips.position');
+    const start = new Vector3().fromArray(hips.values);
+    const legs = new Map(['Right', 'Left'].flatMap(side => legJointNames.map(name => [side + name, []])));
+    const times = [], positions = [], rotation = new Quaternion();
+    const [lift, land, release, settle] = motion.keys.slice(1, 5).map(key => key.t);
+    // 接地を保った姿勢を細かく焼き、再生時の補間でも足裏のずれを抑える。
+    const frames = Math.round(motion.duration * 300);
+    for (let frame = 0; frame <= frames; frame++) {
+      const t = motion.duration * frame / frames;
+      const outgoing = t <= land;
+      const phase = outgoing ? MathUtils.smoothstep(t, lift, land) : MathUtils.smoothstep(t, release, settle);
+      const step = outgoing ? phase : 1 - phase;
+      const rise = 4 * phase * (1 - phase) * distance * 0.13;
+      const rearHip = baseHip + 18 * step * distance / (0.35 * size);
+      const shift = rightAnkle.clone().sub(bentAnkle(right, rearHip, baseKnee));
+      start.clone().add(shift).toArray(positions, positions.length);
+      const target = leftAnkle.clone().add(new Vector3(0, rise, step * distance)).sub(shift);
+      const [frontHip, frontKnee] = step ? anglesForAnkle(left, target) : [baseHip, baseKnee];
+      for (const [side, hip, knee] of [['Right', rearHip, baseKnee], ['Left', frontHip, frontKnee]]) {
+        for (const [index, angle] of [hip, knee, -hip - knee].entries()) {
+          const values = legs.get(side + legJointNames[index]);
+          rotation.setFromAxisAngle(xAxis, MathUtils.degToRad(angle)).toArray(values, values.length);
+        }
+      }
+      times.push(t);
+    }
+    base.tracks = base.tracks.filter(track => track !== hips && !legs.has(track.name.replace(/\.quaternion$/, '')));
+    base.tracks.push(new VectorKeyframeTrack(hips.name, times, positions),
+      ...[...legs].map(([name, values]) => new QuaternionKeyframeTrack(`${name}.quaternion`, times, values)));
   }
+  base.name = option.name;
+  return rig?.prepareClip(base) ?? base;
+}
+
+export function buildMannequin75CompareClip(body, setId, key, height = 1.7) {
+  const set = compareDefinitions.find(({ id }) => id === setId);
+  const option = set?.options.find(item => item.key === key);
+  return option ? set.buildClip(body, option, height) : null;
 }
 
 /** 見本を足した印を読む。前の版の '1' は、最初の 3 つを足した印として読む。 */

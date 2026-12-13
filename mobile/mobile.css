@@ -74,6 +74,9 @@ summary { min-height: 44px; padding: 10px 8px; line-height: 1.4; cursor: pointer
 .post-card button[aria-pressed="true"] { background: #23765b; color: white; border-color: #23765b; }
 .post-card label { display: block; margin-top: 4px; }
 .post-card textarea { box-sizing: border-box; width: 100%; font-size: 16px; }
+.post-compare h3 { overflow-wrap: anywhere; }
+.post-compare-buttons { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.post-compare-buttons button { flex: 1 1 84px; min-width: 0; min-height: 48px; margin: 0; padding: 6px; }
 .post-connection { border: 1px dashed #9aa79f; border-radius: 8px; padding: 8px 12px; margin: 0 0 12px; }
 .post-connection p { margin: 0 0 6px; }
 .post-connection label { display: block; }

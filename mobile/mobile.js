@@ -14,9 +14,10 @@ import { applyFingerPose, updateHelpers, setPose } from '../src/skin.mjs';
 import { exportGlb } from '../src/export_glb.mjs';
 import { writeSettingsFile, readSettingsFile } from '../src/settings_file.mjs';
 import { retargetCustomClips, normalizeCustomMotion } from '../src/custom_motion.mjs';
-import { buildMannequin75SampleMotions, parseAddedSamples, refreshSamples, SAMPLE_NOTES } from '../src/sample_motions_mannequin75.mjs';
-import { latestVersion } from './version_check.mjs';
-import { createPostRelay, createSentDrafts } from './post_relay.mjs';
+import { buildMannequin75SampleMotions, buildMannequin75CompareClip, COMPARE_SETS,
+  parseAddedSamples, refreshSamples, SAMPLE_NOTES } from '../src/sample_motions_mannequin75.mjs';
+import { latestVersion, refreshIfNew } from './version_check.mjs';
+import { createPostRelay, createSentDrafts, createCompareFeedback, compareDraft, COMPARE_NONE, COMPARE_MEMO_LIMIT } from './post_relay.mjs';
 import { createMobileMake } from './mobile_make.js';
 import { STANDARD_NAMES, MOBILE_IMPORTED_BODY, IMPORTED_HEIGHT_INFO, defaultState, normalizeState, serializeState,
   parseState, serializeBodySettings, applySettingsFile, motionGroups, exportNames, pageAddress } from './mobile_state.mjs';
@@ -228,6 +229,7 @@ export async function start(runningVersion) {
 
   let context, mixer, activeClip, makeEditor;
   let playing = true, time = 0, selectionRequest = 0, editingMotion = null;
+  let activeCompare = null;
   let bodyRequest = 0, loadingBody = false, importedScene, importedRig, rigHeight;
   let quaterniusPromise = null, quaterniusRetargeter = null, quaterniusDetails, quaterniusContent;
   let quaterniusRowsShown = false;
@@ -359,7 +361,26 @@ export async function start(runningVersion) {
     updateHelpers(context.body);
     context.body.group.updateMatrixWorld(true);
   }
+  function playClip(clip, label, seek) {
+    const { group } = context.body;
+    if (mixer) {
+      mixer.stopAllAction();
+      mixer.uncacheRoot(group);
+    }
+    mixer = new THREE.AnimationMixer(group);
+    activeClip = clip;
+    mixer.clipAction(clip).play();
+    time = Math.min(seek, clip.duration);
+    applyTime();
+    updateTime();
+    updatePlayButton();
+    $('#play').disabled = false;
+    $('#timeline').disabled = false;
+    $('#current-motion').textContent = label;
+    status('');
+  }
   async function selectMotion(name, restart = true) {
+    activeCompare = null;
     editingMotion = null;
     const request = ++selectionRequest;
     const target = context;
@@ -384,33 +405,22 @@ export async function start(runningVersion) {
       throw error;
     }
     if (request !== selectionRequest || target !== context) return;
-    if (mixer) {
-      mixer.stopAllAction();
-      mixer.uncacheRoot(target.body.group);
-    }
-    mixer = new THREE.AnimationMixer(target.body.group);
-    activeClip = clip;
-    mixer.clipAction(clip).play();
-    time = restart ? 0 : Math.min(time, clip.duration);
-    applyTime();
-    updateTime();
-    updatePlayButton();
-    $('#play').disabled = false;
-    $('#timeline').disabled = false;
+    playClip(clip, labels.get(name), restart ? 0 : time);
     window.__mobile.loadFailed = false;
-    $('#current-motion').textContent = labels.get(name);
     status('');
   }
   async function rebuildBody({ clearHistory = false } = {}) {
     const request = ++bodyRequest;
     ++selectionRequest;
     loadingBody = true;
+    activeCompare = null;
     clearError();
     makeEditor.setActive(false);
     editingMotion = null;
     $('#play').disabled = true;
     $('#timeline').disabled = true;
     status(state.body ? 'デッサン人形を読み込んでいます…' : '');
+    if ($('main').dataset.tab === 'post') renderPost();
     let nextBody;
     try { nextBody = await buildBody(state); }
     catch (error) {
@@ -418,11 +428,11 @@ export async function start(runningVersion) {
       loadingBody = false;
       window.__mobile.loadFailed = true;
       status('');
+      if ($('main').dataset.tab === 'post') renderPost();
       throw error;
     }
     if (request !== bodyRequest) { disposeBody(nextBody); return; }
     if (state.body === MOBILE_IMPORTED_BODY.id) addSampleMotions(nextBody.joints);
-    if ($('main').dataset.tab === 'post') renderPost();
     loadingBody = false;
     const previous = context?.body;
     if (mixer) { mixer.stopAllAction(); mixer.uncacheRoot(previous.group); mixer = null; }
@@ -434,6 +444,7 @@ export async function start(runningVersion) {
     resize();
     fitCamera(true);
     if (clearHistory) makeEditor.refresh({ clearHistory });
+    if ($('main').dataset.tab === 'post') renderPost();
     if (canEditPose()) {
       makeEditor.setActive(true);
       window.__mobile.loadFailed = false;
@@ -585,7 +596,7 @@ export async function start(runningVersion) {
       const wrapper = element('div', undefined, 'motion-row');
       const button = element('button', row.label);
       button.type = 'button';
-      button.setAttribute('aria-pressed', String(row.name === state.selectedMotion));
+      button.setAttribute('aria-pressed', String(!activeCompare && row.name === state.selectedMotion));
       button.addEventListener('click', () => guard(() => selectMotion(row.name)));
       rowButtons.set(row.name, button);
       const include = element('label', undefined, 'include-label');
@@ -648,6 +659,8 @@ export async function start(runningVersion) {
   const sentMemos = {};
   // 送れた下書きのカードは消す(送れたと分かるように)。「送った下書きも見る」でまた出せる。
   const sentDrafts = createSentDrafts();
+  const compareFeedback = createCompareFeedback(postRelay, sentDrafts);
+  const compareErrors = new Map();
   let showSentDrafts = false;
   let postScroll = false;
   function renderPostConnection(list, make) {
@@ -686,6 +699,103 @@ export async function start(runningVersion) {
     }
     list.append(box);
   }
+  function canCompare() {
+    return !loadingBody && state.body === MOBILE_IMPORTED_BODY.id && context?.bodyId === state.body;
+  }
+  function renderCompareCard(list, make, set) {
+    const hidden = compareFeedback.hidden(set);
+    if (hidden && !showSentDrafts) return;
+    const card = make('article', undefined, 'post-card post-compare');
+    card.dataset.draft = compareDraft(set);
+    if (hidden) card.classList.add('is-sent');
+    card.append(make('h3', `比べる · ${set.title}`), make('p', set.question));
+    if (hidden) card.append(make('p', set.withdrawn ? '取り下げられました。' : '送りました。', 'post-sent-mark'));
+    const ready = canCompare();
+    if (!ready) card.append(make('p', loadingBody && state.body === MOBILE_IMPORTED_BODY.id
+      ? 'デッサン人形を読み込んでいます。' : '「体」でデッサン人形を選ぶと見比べられます。'));
+    const viewing = activeCompare?.id === set.id ? activeCompare.key : null;
+    const buttons = make('div', undefined, 'post-compare-buttons');
+    const optionText = option => `${option.key} ${option.label}`;
+    for (const option of set.options) {
+      const play = make('button', optionText(option));
+      play.id = `post-compare-${set.id}-${option.key}`;
+      play.type = 'button';
+      play.disabled = !ready;
+      play.setAttribute('aria-pressed', String(option.key === viewing));
+      play.addEventListener('click', () => guard(() => {
+        if (!canCompare()) return;
+        const clip = buildMannequin75CompareClip(context.body, set.id, option.key, state.importedHeight);
+        ++selectionRequest;
+        editingMotion = null;
+        playing = true;
+        clearError();
+        for (const button of rowButtons.values()) button.setAttribute('aria-pressed', 'false');
+        playClip(clip, `${set.title} · ${optionText(option)}`, activeCompare ? time : 0);
+        activeCompare = { id: set.id, key: option.key };
+        renderPost();
+        document.getElementById(play.id)?.focus({ preventScroll: true });
+      }));
+      buttons.append(play);
+    }
+    card.append(buttons);
+    const preview = set.options.find(option => option.key === viewing);
+    if (preview) card.append(make('p', preview.note));
+    const choices = make('div', undefined, 'post-compare-buttons');
+    const choose = make('button', 'これが近い');
+    const none = make('button', 'どれも違う');
+    choose.type = none.type = 'button';
+    choices.append(choose, none);
+    card.append(choices);
+    const selected = make('p');
+    selected.setAttribute('aria-live', 'polite');
+    const memoLabel = make('label');
+    const memo = make('textarea');
+    memo.id = `post-compare-memo-${set.id}`;
+    memoLabel.htmlFor = memo.id;
+    memo.rows = 2;
+    memo.maxLength = COMPARE_MEMO_LIMIT;
+    memo.value = compareFeedback.read(set).memo;
+    const send = make('button', 'Claude へ送る');
+    send.type = 'button';
+    const error = make('p', compareErrors.get(set.id) ?? '');
+    error.setAttribute('role', 'status');
+    function refreshChoice() {
+      const { choice } = compareFeedback.read(set);
+      const option = set.options.find(item => item.key === choice);
+      const other = choice === COMPARE_NONE;
+      selected.textContent = option ? `選んだもの：${optionText(option)}` : other ? '選んだもの：どれも違う' : 'まだ選んでいません。';
+      choose.disabled = !ready || !viewing || hidden;
+      none.disabled = !ready || hidden;
+      choose.setAttribute('aria-pressed', String(!!viewing && choice === viewing));
+      none.setAttribute('aria-pressed', String(other));
+      memoLabel.textContent = other ? 'メモ（どこが違うか書いてください）' : 'メモ（書かなくても送れます）';
+      memo.required = other;
+      memo.disabled = hidden;
+      send.disabled = !ready || !compareFeedback.canSend(set);
+    }
+    choose.addEventListener('click', () => { compareFeedback.update(set, { choice: viewing }); refreshChoice(); });
+    none.addEventListener('click', () => { compareFeedback.update(set, { choice: COMPARE_NONE }); refreshChoice(); });
+    memo.addEventListener('input', () => { compareFeedback.update(set, { memo: memo.value }); refreshChoice(); });
+    send.addEventListener('click', () => guard(async () => {
+      if (!canCompare() || !compareFeedback.canSend(set)) return;
+      compareErrors.delete(set.id);
+      const pending = compareFeedback.send(set);
+      refreshChoice();
+      try {
+        if (await pending) {
+          showSentDrafts = false;
+          postScroll = true;
+          postStatus = `「${set.title}」の答えを送りました。カードをしまいました。`;
+        }
+      } catch (failure) {
+        compareErrors.set(set.id, `送れませんでした。${failure.message}`);
+      }
+      renderPost();
+    }));
+    refreshChoice();
+    card.append(selected, memoLabel, memo, send, error);
+    list.append(card);
+  }
   function renderPost() {
     const list = $('#post-list');
     list.replaceChildren();
@@ -696,8 +806,10 @@ export async function start(runningVersion) {
       return element;
     };
     renderPostConnection(list, make);
+    for (const set of COMPARE_SETS) renderCompareCard(list, make, set);
     const drafts = Object.entries(SAMPLE_NOTES).sort(([, a], [, b]) => b.made.localeCompare(a.made));
-    const sentCount = drafts.filter(([name, info]) => sentDrafts.hidden(name, info)).length;
+    const sentCount = drafts.filter(([name, info]) => sentDrafts.hidden(name, info)).length +
+      COMPARE_SETS.filter(compareFeedback.hidden).length;
     if (sentCount) {
       const toggle = make('button', showSentDrafts ? 'しまった下書きを隠す' : `しまった下書きも見る(${sentCount})`, 'post-sent-toggle');
       toggle.type = 'button';
@@ -705,7 +817,7 @@ export async function start(runningVersion) {
       toggle.addEventListener('click', () => { showSentDrafts = !showSentDrafts; renderPost(); });
       list.append(toggle);
     }
-    if (!showSentDrafts && drafts.length && sentCount === drafts.length) {
+    if (!showSentDrafts && sentCount && sentCount === drafts.length + COMPARE_SETS.length) {
       list.append(make('p', '今の下書きは全部送りました。Claude が作り直したり新しく作ったりすると、ここに出ます。', 'post-empty'));
     }
     for (const [name, info] of drafts) {
@@ -727,7 +839,7 @@ export async function start(runningVersion) {
       }
       const play = make('button', motion ? '再生する' : 'もう一度入れる');
       play.type = 'button';
-      if (motion && state.selectedMotion === `u/${name}`) play.setAttribute('aria-pressed', 'true');
+      if (!activeCompare && motion && state.selectedMotion === `u/${name}`) play.setAttribute('aria-pressed', 'true');
       play.disabled = !motion && !(context?.bodyId === MOBILE_IMPORTED_BODY.id && context.body?.joints);
       play.addEventListener('click', () => guard(async () => {
         if (!motion) {
@@ -924,6 +1036,7 @@ export async function start(runningVersion) {
     onPose(sourceBody, motion, poseTime = 0) {
       if (!canEditPose()) return;
       ++selectionRequest;
+      activeCompare = null;
       playing = false;
       if (mixer) { mixer.stopAllAction(); mixer.uncacheRoot(context.body.group); mixer = null; }
       activeClip = null; editingMotion = motion; time = poseTime;
