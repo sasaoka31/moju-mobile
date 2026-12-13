@@ -409,44 +409,218 @@ function smashSink(t) {
   return SMASH_SINK.at(-1)[1];
 }
 
-// 足は前後に開いた構え(左足が前)で床に置いたまま動かさず、体の沈みに合わせて腰の高さと両脚の曲げだけを細かく焼く。
+const smashFollow = t => smooth01((t - 0.6) / 0.15) * (1 - smooth01((t - 0.75) / 0.45));
+
 function smashClip(body, option, height) {
+  return bakeSmash(body, option.name, option.key, height);
+}
+
+// 体の沈みに合わせて、腰の位置と、足を床に保つための曲げを細かく焼く。左足が前。
+function bakeSmash(body, name, direction, height, { hipShift = 0, deep = false } = {}) {
   const { joints, rig } = body;
-  const motion = smashMotion(joints, option.key);
-  motion.name = option.name;
+  const motion = smashMotion(joints, direction);
+  motion.name = name;
   const base = buildCustomClip(rig?.prepareCustomMotion(motion) ?? motion, body);
   const right = legSegments(joints, 'Right'), left = legSegments(joints, 'Left');
   const { hip: baseHip, knee: baseKnee } = SMASH_STANCE;
-  const stagger = SMASH_STANCE.stagger * Math.min(1, height / 1.7);
+  const size = Math.min(1, height / 1.7);
+  const stagger = SMASH_STANCE.stagger * size;
   const rightAnkle = bentAnkle(right, baseHip, baseKnee);
   const leftAnkle = bentAnkle(left, baseHip, baseKnee);
+  const front = leftAnkle.clone().add(new Vector3(0, 0, stagger));
+  const at = name => new Vector3().fromArray(joints.find(joint => joint.name === name).position);
+  const ball = hipShift ? rightAnkle.clone().add(at('RightToes').sub(at('RightFoot'))) : null;
   const hips = base.tracks.find(track => track.name === 'Hips.position');
   const start = new Vector3().fromArray(hips.values);
   const legs = new Map(['Right', 'Left'].flatMap(side => legJointNames.map(name => [side + name, []])));
+  const toes = hipShift ? [] : null;
   const times = [], positions = [], rotation = new Quaternion();
   const frames = Math.round(SMASH_DURATION * 300);
   for (let frame = 0; frame <= frames; frame++) {
     const t = SMASH_DURATION * frame / frames;
-    const sink = smashSink(t);
-    // 後ろの右足は動かさない。腰を動かして右足首を同じ場所に保ち、左足首も同じ場所(右より stagger 前)に保つ。
+    // 深い振り抜きでは、腰をさらに落とす(上体の前傾は smashAfterClip で足す)。
+    const sink = smashSink(t) + (deep ? 1.1 * smashFollow(t) : 0);
+    // 右足首を基準にして沈み、左足首も構えと同じ場所に保つ。
     const rearHip = baseHip - 14 * sink, rearKnee = baseKnee + 20 * sink;
     const shift = rightAnkle.clone().sub(bentAnkle(right, rearHip, rearKnee));
+    let angles = { Right: [rearHip, rearKnee, -rearHip - rearKnee] };
+    if (ball) {
+      const settle = 1 - smooth01((t - 0.75) / 0.45);
+      const push = smooth01((t - 0.34) / 0.13) * settle;
+      const heel = (8 + 100 * hipShift) * smooth01((t - 0.32) / 0.13) * settle;
+      const rear = ankleAtHeelLift(rightAnkle, ball, heel * DEG);
+      shift.z = MathUtils.lerp(shift.z, hipShift * size, push);
+      shift.y = Math.min(shift.y + 0.1 * hipShift * size * push,
+        hipReachHeight(rear, right, shift.z, 0.99), hipReachHeight(front, left, shift.z, 0.99));
+      angles = {
+        Right: plantedLegAngles('Right', right, rear.clone().sub(shift), heel),
+        Left: plantedLegAngles('Left', left, front.clone().sub(shift)),
+      };
+      // かかとを上げても、つま先から先は床と平行のまま。
+      rotation.setFromAxisAngle(xAxis, -heel * DEG).toArray(toes, toes.length);
+    } else {
+      const [frontHip, frontKnee] = anglesForAnkle(left, front.clone().sub(shift));
+      angles.Left = [frontHip, frontKnee, -frontHip - frontKnee];
+    }
     start.clone().add(shift).toArray(positions, positions.length);
-    const target = leftAnkle.clone().add(new Vector3(0, 0, stagger)).sub(shift);
-    const [frontHip, frontKnee] = anglesForAnkle(left, target);
-    for (const [side, hip, knee] of [['Right', rearHip, rearKnee], ['Left', frontHip, frontKnee]]) {
-      for (const [index, angle] of [hip, knee, -hip - knee].entries()) {
+    for (const side of ['Right', 'Left']) {
+      for (const [index, angle] of angles[side].entries()) {
         const values = legs.get(side + legJointNames[index]);
         rotation.setFromAxisAngle(xAxis, MathUtils.degToRad(angle)).toArray(values, values.length);
       }
     }
     times.push(t);
   }
+  if (toes) legs.set('RightToes', toes);
   base.tracks = base.tracks.filter(track => track !== hips && !legs.has(track.name.replace(/\.quaternion$/, '')));
   base.tracks.push(new VectorKeyframeTrack(hips.name, times, positions),
     ...[...legs].map(([name, values]) => new QuaternionKeyframeTrack(`${name}.quaternion`, times, values)));
-  base.name = option.name;
+  base.name = name;
   return rig?.prepareClip(base) ?? base;
+}
+
+// 指の回転は、人形ごとの指の向きに直したあとの値で、曲がる範囲と同じ物差しでは測れない。握りは元のまま使う。
+const FINGER_TRACK = /(Thumb|Index|Middle|Ring|Little)\d\.quaternion$/;
+
+// 曲がる範囲の中で、元の向きに一番近い角度(ラジアン)を探す。
+// x・y・z を別々に切りそろえると、ひじが 90 度ねじれた所で向きが急に飛ぶので、1 つずつ何度か合わせ直す。
+function nearestInLimits(target, limits) {
+  const axes = ['x', 'y', 'z'];
+  const start = new Euler().setFromQuaternion(target, 'XYZ');
+  const range = axes.map(axis => limits[axis].map(value => value * DEG));
+  const angles = axes.map((axis, index) => MathUtils.clamp(start[axis], ...range[index]));
+  if (axes.every((axis, index) => Math.abs(start[axis] - angles[index]) <= 1e-6)) return null;
+  const trial = new Quaternion(), euler = new Euler();
+  const dot = (index, value) => {
+    const next = [...angles];
+    next[index] = value;
+    return trial.setFromEuler(euler.set(...next, 'XYZ')).dot(target);
+  };
+  for (let round = 0; round < 40; round++) {
+    for (const index of [0, 1, 2]) {
+      const [min, max] = range[index];
+      if (min === max) continue;
+      // 1 つの角度だけを動かすと、近さは cos(角度/2) と sin(角度/2) の足し算になる。
+      const cos = dot(index, 0), sin = dot(index, Math.PI);
+      const sign = Math.sign(dot(index, angles[index])) || 1;
+      const best = 2 * Math.atan2(sign * sin, sign * cos);
+      if (best >= min && best <= max) angles[index] = best;
+      else angles[index] = Math.abs(dot(index, min)) >= Math.abs(dot(index, max)) ? min : max;
+    }
+  }
+  return new Quaternion().setFromEuler(new Euler(...angles, 'XYZ'));
+}
+
+function bakeLimitedSmash(body, option, height, stance) {
+  const clip = bakeSmash(body, option.name, 'A', height, stance);
+  // 補間の途中でひじなどが曲がる範囲を外れるので、再生用のキーを細かく置いて角度を収める。
+  const frames = Math.round(clip.duration * 960);
+  const times = Array.from({ length: frames + 1 }, (_, frame) => frame * clip.duration / frames);
+  const rotation = new Quaternion();
+  clip.tracks = clip.tracks.map(track => {
+    const limits = SAMPLE_LIMITS[track.name.replace(/\.quaternion$/, '')];
+    if (!limits || FINGER_TRACK.test(track.name)) return track;
+    const sample = track.createInterpolant();
+    const values = [];
+    let corrected = false;
+    for (const time of times) {
+      rotation.fromArray(sample.evaluate(time)).normalize();
+      const inside = nearestInLimits(rotation, limits);
+      if (inside) corrected = true;
+      (inside ?? rotation).toArray(values, values.length);
+    }
+    return corrected ? new QuaternionKeyframeTrack(track.name, times, values) : track;
+  });
+  return clip;
+}
+
+// 同じ姿勢を別の時刻に置く。区間の端にもキーを置くので、止めた所からなめらかに続けられる。
+function retimeSmash(clip, spans) {
+  clip.tracks = clip.tracks.map(track => {
+    const times = [], values = [], sample = track.createInterpolant();
+    const add = (time, source) => {
+      times.push(time);
+      values.push(...sample.evaluate(source));
+    };
+    add(0, spans[0][0]);
+    for (const [from, to, start, end] of spans) {
+      const low = Math.fround(Math.min(from, to)), high = Math.fround(Math.max(from, to));
+      const inside = track.times.filter(t => t > low && t < high);
+      if (from > to) inside.reverse();
+      for (const t of inside) add(start + (end - start) * (t - from) / (to - from), t);
+      add(end, to);
+    }
+    return new track.constructor(track.name, times, values, track.getInterpolation());
+  });
+  clip.duration = spans.at(-1)[3];
+  return clip;
+}
+
+function smashWindClip(body, option, height) {
+  const clip = bakeLimitedSmash(body, option, height);
+  const wind = { A: 0.2, B: 0.35, C: 0.65 }[option.key];
+  if (wind === 0.35) return clip;
+  const lift = Math.min(wind, 0.35);
+  const spans = [[0, 0.35, 0, lift]];
+  if (wind > lift) spans.push([0.35, 0.35, lift, wind]);
+  spans.push([0.35, SMASH_DURATION, wind, wind + (SMASH_DURATION - 0.35)]);
+  return retimeSmash(clip, spans);
+}
+
+function smashHipClip(body, option, height) {
+  return bakeLimitedSmash(body, option, height, { hipShift: { A: 0, B: 0.08, C: 0.18 }[option.key] });
+}
+
+// 脚と腰の場所は床に合わせて焼いてあるので、上半身だけを替える。
+const LOWER_TRACK = /^(Hips\.position|(Left|Right)(UpperLeg|LowerLeg|Foot|Toes|Toe\d)\.quaternion)$/;
+
+// 上半身の向きを、始まりの時刻から細かいキーで置き直す(曲がる範囲の中に収める)。
+function rewriteUpper(clip, begin, turnAt) {
+  const steps = Math.round((clip.duration - begin) * 480);
+  clip.tracks = clip.tracks.map(track => {
+    if (LOWER_TRACK.test(track.name) || !track.name.endsWith('.quaternion')) return track;
+    const name = track.name.replace(/\.quaternion$/, '');
+    const limits = FINGER_TRACK.test(track.name) ? null : SAMPLE_LIMITS[name];
+    const sample = track.createInterpolant();
+    const read = t => new Quaternion().fromArray(sample.evaluate(t)).normalize();
+    const turn = turnAt(name, read);
+    if (!turn) return track;
+    const start = Math.fround(begin), times = [], values = [];
+    track.times.forEach((t, index) => {
+      if (t < start - 1e-6) { times.push(t); values.push(...track.values.slice(index * 4, index * 4 + 4)); }
+    });
+    for (let step = 0; step <= steps; step++) {
+      const t = begin + (clip.duration - begin) * step / steps;
+      const rotation = turn(t);
+      times.push(t);
+      values.push(...((limits && nearestInLimits(rotation, limits)) ?? rotation).toArray());
+    }
+    return new QuaternionKeyframeTrack(track.name, times, values);
+  });
+  return clip;
+}
+
+// 下まで振り抜くときに、上体をさらに前へ倒す角度(度)。頭は少し起こして前を見る。
+const SMASH_DEEP_LEAN = Object.freeze({ Spine: 12, Chest: 10, Head: -10 });
+
+function smashAfterClip(body, option, height) {
+  const clip = bakeLimitedSmash(body, option, height, { deep: option.key === 'C' });
+  if (option.key === 'A') {
+    // 当たった姿勢で止まり、振り上げ直さずに、そのまま構えへ戻る。
+    const back = 0.74, end = 1.29;
+    retimeSmash(clip, [[0, 0.5, 0, 0.5], [0.5, 0.5, 0.5, back], [0.5, 0, back, end]]);
+    return rewriteUpper(clip, back, (name, read) => {
+      const hit = read(0.6), guard = read(0);
+      return t => hit.clone().slerp(guard, smooth01((t - back) / (end - back)));
+    });
+  }
+  if (option.key === 'C') {
+    return rewriteUpper(clip, 0.6, (name, read) => {
+      const lean = SMASH_DEEP_LEAN[name];
+      return lean && (t => new Quaternion().setFromAxisAngle(xAxis, lean * DEG * smashFollow(t)).multiply(read(t)));
+    });
+  }
+  return clip;
 }
 
 // 一覧の並びは punch-step が先(今ある確かめがそう読む)。画面では pinned の組を先に出す。
@@ -471,6 +645,88 @@ const compareDefinitions = [
       Object.freeze({ key: 'C', label: 'よこ', name: 'CompareSmashSide', note: '右の横から左へ、胸〜腰の高さで振る。' }),
     ]),
   },
+  // 殴る 1〜5: 前足を動かさず、後ろ足で地面を蹴って腰から右ストレートを打つ。B が土台で、1 組につき 1 つのことだけを変える。
+  // 数字の表は PUNCH_BASE / PUNCH_VARIANTS(下)にある。
+  {
+    id: 'punch-hip', title: '殴る 1: 腰の出し方', question: 'どの腰の出し方が近いですか？',
+    made: '2026-12-13', pinned: true, buildClip: punchClip,
+    note: '足を前後に開いて、後ろ足で地面を蹴って右ストレートを打つ動きです。違うのは腰を前へ出す大きさだけです(かかとの上がりと後ろひざの伸びも、腰に合わせて増えます)。',
+    options: Object.freeze([
+      Object.freeze({ key: 'A', label: '小さく 8cm', name: 'ComparePunchHipSmall', note: '腰を約8cm前へ出す。' }),
+      Object.freeze({ key: 'B', label: '中くらい 16cm', name: 'ComparePunchHipMid', note: '腰を約16cm前へ出す。' }),
+      Object.freeze({ key: 'C', label: '大きく 24cm', name: 'ComparePunchHipLarge', note: '腰を約24cm前へ出す。' }),
+    ]),
+  },
+  {
+    id: 'punch-twist', title: '殴る 2: 体のひねり', question: 'どの体のひねりが近いですか？',
+    made: '2026-12-13', pinned: true, buildClip: punchClip,
+    note: '右ストレートを打つ動きで、違うのは腰・背骨・胸の回りの大きさだけです(曲がる範囲の中で動かします)。',
+    options: Object.freeze([
+      Object.freeze({ key: 'A', label: '小さく', name: 'ComparePunchTwistSmall', note: '胸の向きを、ためから当たるまでに約16度回す。' }),
+      Object.freeze({ key: 'B', label: '中くらい', name: 'ComparePunchTwistMid', note: '胸の向きを、ためから当たるまでに約34度回す。' }),
+      Object.freeze({ key: 'C', label: '大きく', name: 'ComparePunchTwistLarge', note: '胸の向きを、ためから当たるまでに約50度回す。' }),
+    ]),
+  },
+  {
+    id: 'punch-wind', title: '殴る 3: ための長さ', question: 'どのための長さが近いですか？',
+    made: '2026-12-13', pinned: true, buildClip: punchClip,
+    note: '右ストレートを打つ動きで、違うのは打つ前の「ため」の長さだけです(ための深さ・打つ速さ・止まる・戻る時間は同じ)。',
+    options: Object.freeze([
+      Object.freeze({ key: 'A', label: '短い 0.12秒', name: 'ComparePunchWindShort', note: 'ためが 0.12 秒。すぐ打つ。' }),
+      Object.freeze({ key: 'B', label: 'ふつう 0.3秒', name: 'ComparePunchWindNormal', note: 'ためが 0.3 秒。' }),
+      Object.freeze({ key: 'C', label: '長い 0.55秒', name: 'ComparePunchWindLong', note: 'ためが 0.55 秒。じっくり引いてから打つ。' }),
+    ]),
+  },
+  {
+    id: 'punch-after', title: '殴る 4: 当たった後', question: 'どの当たった後の動きが近いですか？',
+    made: '2026-12-13', pinned: true, buildClip: punchClip,
+    note: '右ストレートを打つ動きで、違うのは当たった後の動きだけです。',
+    options: Object.freeze([
+      Object.freeze({ key: 'A', label: 'すぐ引く', name: 'ComparePunchAfterCut', note: '当たったら止まらずにすぐ引く。' }),
+      Object.freeze({ key: 'B', label: '少し止まる 0.1秒', name: 'ComparePunchAfterHold', note: '当たった所で 0.1 秒止まってから引く。' }),
+      Object.freeze({ key: 'C', label: '押し込む', name: 'ComparePunchAfterPush', note: '0.2 秒かけて腰と肩をさらに前へ押してから引く。' }),
+    ]),
+  },
+  {
+    id: 'punch-guard', title: '殴る 5: 構えの手の高さ', question: 'どの構えの手の高さが近いですか？',
+    made: '2026-12-13', pinned: true, buildClip: punchClip,
+    note: '右ストレートを打つ動きで、違うのは構えの両手(グー)の高さだけです。',
+    options: Object.freeze([
+      Object.freeze({ key: 'A', label: '低い(胸の前)', name: 'ComparePunchGuardLow', note: '両手を胸の前に構える。' }),
+      Object.freeze({ key: 'B', label: 'あごの前', name: 'ComparePunchGuardChin', note: '両手をあごの前に構える。' }),
+      Object.freeze({ key: 'C', label: '高い(ほお・目の横)', name: 'ComparePunchGuardHigh', note: '両手をほおや目の横に構える。' }),
+    ]),
+  },
+  {
+    id: 'smash-wind', title: '叩く 1: ための長さ', question: 'どのための長さが近いですか？',
+    made: '2026-12-13', pinned: true, hold: COMPARE_STICK, buildClip: smashWindClip,
+    note: '頭の上からまっすぐ叩きます。違うのは振り始めるまでの長さだけです。',
+    options: Object.freeze([
+      Object.freeze({ key: 'A', label: '短い 0.2秒', name: 'CompareSmashWindShort', note: 'すばやく振り上げて叩く。' }),
+      Object.freeze({ key: 'B', label: 'ふつう 0.35秒', name: 'CompareSmashWindNormal', note: '振り上げてから、そのまま叩く。' }),
+      Object.freeze({ key: 'C', label: '長い 0.65秒', name: 'CompareSmashWindLong', note: '振り上げた所で少し待ってから叩く。' }),
+    ]),
+  },
+  {
+    id: 'smash-hip', title: '叩く 2: 腰と後ろ足の使い方', question: 'どの腰と後ろ足の使い方が近いですか？',
+    made: '2026-12-13', pinned: true, hold: COMPARE_STICK, buildClip: smashHipClip,
+    note: '頭の上からまっすぐ叩きます。違うのは腰と後ろ足の使い方だけです。',
+    options: Object.freeze([
+      Object.freeze({ key: 'A', label: '使わない', name: 'CompareSmashHipNone', note: '足で蹴らず、その場で沈む。' }),
+      Object.freeze({ key: 'B', label: '少し', name: 'CompareSmashHipSmall', note: '後ろ足で床を蹴り、腰を約8cm前へ出す。' }),
+      Object.freeze({ key: 'C', label: '大きく', name: 'CompareSmashHipLarge', note: '後ろ足で床を強く蹴り、腰を約18cm前へ出す。' }),
+    ]),
+  },
+  {
+    id: 'smash-after', title: '叩く 3: 当たった後', question: 'どの当たった後の動きが近いですか？',
+    made: '2026-12-13', pinned: true, hold: COMPARE_STICK, buildClip: smashAfterClip,
+    note: '頭の上からまっすぐ叩きます。違うのは当たった後の動きだけです。',
+    options: Object.freeze([
+      Object.freeze({ key: 'A', label: 'ぴたっと止まる', name: 'CompareSmashAfterStop', note: '当たった所で長めに止まり、それから戻す。' }),
+      Object.freeze({ key: 'B', label: '少し沈む', name: 'CompareSmashAfterSink', note: '棒を少し振り抜き、体も少し沈む。' }),
+      Object.freeze({ key: 'C', label: '下まで振り抜く', name: 'CompareSmashAfterLow', note: 'すねの高さまで棒を振り抜き、体も深く沈む。' }),
+    ]),
+  },
 ];
 export const COMPARE_SETS = Object.freeze(compareDefinitions.map(({ buildClip, ...set }) => Object.freeze(set)));
 
@@ -485,6 +741,26 @@ function anglesForAnkle({ thigh, shin }, ankle) {
   const hip = angle(ankle) - Math.atan2(b * Math.sin(bend), a + b * Math.cos(bend)) - angle(thigh);
   const knee = bend - (angle(shin) - angle(thigh));
   return [hip, knee].map(MathUtils.radToDeg);
+}
+
+function ankleAtHeelLift(ankle, ball, heel) {
+  return ball.clone().add(ankle.clone().sub(ball).applyAxisAngle(xAxis, heel));
+}
+
+function legLengths({ thigh, shin }) {
+  return [Math.hypot(thigh.y, thigh.z), Math.hypot(shin.y, shin.z)];
+}
+
+function hipReachHeight(ankle, leg, hipsZ, reach) {
+  const [thigh, shin] = legLengths(leg);
+  const limit = reach * (thigh + shin), across = ankle.z - hipsZ;
+  return ankle.y + Math.sqrt(Math.max(0, limit ** 2 - across ** 2));
+}
+
+function plantedLegAngles(side, leg, ankle, heel = 0) {
+  const [hip, knee] = anglesForAnkle(leg, ankle);
+  return [hip, knee, heel - hip - knee].map((angle, index) =>
+    MathUtils.clamp(angle, ...SAMPLE_LIMITS[side + legJointNames[index]].x));
 }
 
 function punchStepClip(body, option, height) {
@@ -531,6 +807,243 @@ function punchStepClip(body, option, height) {
     base.tracks.push(new VectorKeyframeTrack(hips.name, times, positions),
       ...[...legs].map(([name, values]) => new QuaternionKeyframeTrack(`${name}.quaternion`, times, values)));
   }
+  base.name = option.name;
+  return rig?.prepareClip(base) ?? base;
+}
+
+// ---- 殴る: 後ろ足で地面を蹴り、腰から右ストレートを打つ(前足は床に置いたまま踏み出さない) ----
+// 初めに決めた値。組ごとに変える所だけを PUNCH_VARIANTS に書く(option.name ごと)。
+const PUNCH_BASE = Object.freeze({
+  gap: 0.30,        // 前後の足の開き(m。身長 1.7m のとき)
+  hipShift: 0.16,   // 腰の前への移動(m)。かかとの上がりも、この大きさに合わせて増える
+  twist: 'mid',     // 胸の向きの回り(ためから当たるまで): small / mid / large
+  windTime: 0.3,    // ための長さ(秒)
+  strike: 0.14,     // 打つ時間(秒)
+  hold: 0.1,        // 当たってから止まる時間(秒)
+  pushTime: 0,      // 当たってから押し込む時間(秒)
+  pushAmount: 0,    // 押し込む量(0 = 押し込まない、1 = 腰と肩をさらに前へ押す)
+  recover: 0.5,     // 構えに戻る時間(秒)
+  aimX: 0,          // 当たる拳の左右の場所(m。0 = 体の真ん中、- は右)
+  guard: 'chin',    // 構えの拳の高さ: low(胸の前)/ chin(あご)/ high(ほお・目の横)
+});
+// 腰(Spine)と背骨(Chest)の左右の回り(度)。wind = ため、hit = 当たる時。
+const PUNCH_TWIST = Object.freeze({
+  small: { wind: [-3, -6], hit: [5, 10] },
+  mid: { wind: [-6, -12], hit: [10, 22] },
+  large: { wind: [-10, -22], hit: [16, 28] },
+});
+// 構え(あごの高さ)から拳をずらす高さ(m)。
+const PUNCH_GUARD = Object.freeze({ low: -0.22, chin: 0, high: 0.1 });
+const PUNCH_VARIANTS = Object.freeze({
+  ComparePunchHipSmall: { hipShift: 0.08 }, ComparePunchHipMid: {}, ComparePunchHipLarge: { hipShift: 0.24 },
+  ComparePunchTwistSmall: { twist: 'small' }, ComparePunchTwistMid: {}, ComparePunchTwistLarge: { twist: 'large' },
+  ComparePunchWindShort: { windTime: 0.12 }, ComparePunchWindNormal: {}, ComparePunchWindLong: { windTime: 0.55 },
+  ComparePunchAfterCut: { hold: 0 }, ComparePunchAfterHold: {}, ComparePunchAfterPush: { hold: 0, pushTime: 0.2, pushAmount: 1 },
+  ComparePunchGuardLow: { guard: 'low' }, ComparePunchGuardChin: {}, ComparePunchGuardHigh: { guard: 'high' },
+});
+/** 殴るの組の option.name から、その動きに使う数字の表(初めに決めた値 + 組ごとの上書き)を返す。 */
+export function punchParams(name) {
+  return { ...PUNCH_BASE, ...PUNCH_VARIANTS[name] };
+}
+
+const smooth01 = value => { const alpha = MathUtils.clamp(value, 0, 1); return alpha * alpha * (3 - 2 * alpha); };
+
+// 関節の角度から、ある関節の場所を出す(根から鎖をたどる)。目の場所へ手首を近づける探索も行う。
+function handSolver(joints) {
+  const byName = new Map(joints.map(joint => [joint.name, joint]));
+  const chains = new Map();
+  const chainOf = name => {
+    if (!chains.has(name)) {
+      const list = [];
+      for (let joint = byName.get(name); joint; joint = joint.parent ? byName.get(joint.parent) : null) list.unshift(joint);
+      chains.set(name, list.map((joint, index) => ({
+        name: joint.name,
+        offset: new Vector3().fromArray(joint.position).sub(index ? new Vector3().fromArray(list[index - 1].position) : new Vector3()),
+      })));
+    }
+    return chains.get(name);
+  };
+  const matrix = new Matrix4(), local = new Matrix4(), turn = new Quaternion(), euler = new Euler(), unit = new Vector3(1, 1, 1);
+  function place(pose, name) {
+    matrix.identity();
+    for (const { name: joint, offset } of chainOf(name)) {
+      const [x, y, z] = pose[joint] ?? [0, 0, 0];
+      euler.set(x * DEG, y * DEG, z * DEG, 'XYZ');
+      matrix.multiply(local.compose(offset, turn.setFromEuler(euler), unit));
+    }
+    return new Vector3().setFromMatrixPosition(matrix);
+  }
+  // free の関節の角度を、曲がる範囲の中で少しずつ動かして、手首を target に近づける。動かした関節の角度だけを返す。
+  function reach(start, hand, target, free) {
+    let pose = { ...start };
+    for (const [name] of free) pose[name] = [...(start[name] ?? [0, 0, 0])];
+    let best = place(pose, hand).distanceTo(target);
+    for (let step = 16; step >= 0.1; step /= 2) {
+      for (let improved = true; improved;) {
+        improved = false;
+        for (const [name, axis] of free) {
+          const [min, max] = SAMPLE_LIMITS[name][['x', 'y', 'z'][axis]];
+          for (const direction of [1, -1]) {
+            const value = Math.round(MathUtils.clamp(pose[name][axis] + direction * step, min, max) * 10) / 10;
+            if (value === pose[name][axis]) continue;
+            const trial = { ...pose, [name]: [...pose[name]] };
+            trial[name][axis] = value;
+            const distance = place(trial, hand).distanceTo(target);
+            if (distance < best - 1e-7) { pose = trial; best = distance; improved = true; }
+          }
+        }
+      }
+    }
+    return Object.fromEntries([...new Set(free.map(([name]) => name))].map(name => [name, pose[name]]));
+  }
+  return { place, reach };
+}
+
+// 殴るの動きの設計。poseAt(t) は上半身の角度、legsAt(t) は腰の場所と両脚の角度を返す。
+function punchPlan(joints, P, size) {
+  const solver = handSolver(joints);
+  const at = name => new Vector3().fromArray(joints.find(joint => joint.name === name).position);
+  const fists = { ...handShape('fist', 'Right'), ...handShape('fist', 'Left') };
+  const { windTime: W, strike: S, hold, pushTime, recover: R } = P;
+  const duration = W + S + hold + pushTime + R;
+  const tw = PUNCH_TWIST[P.twist];
+
+  // 打つ間の順番: 0 後ろ足 → 1 腰 → 2 背骨 → 3 肩 → 4 ひじ(拳は最後に伸び切る)。少しずつ遅らせ、ひじが打つ時間いっぱいで伸び切る。
+  const span = S * 0.6, lag = (S - span) / 4;
+  const stage = (index, tau) => smooth01((tau - lag * index) / span);
+  // 時刻 → ため w(0〜1)/ 打つ途中 tau(0〜S)/ 押し込み push(0〜1)。戻りは、来た道(打つ動きの逆)をたどってから構えへ。
+  const t1 = W + S, t2 = t1 + hold, t3 = t2 + pushTime, back = 0.4;
+  const phaseAt = t => {
+    if (t <= W) return { w: smooth01(t / W), tau: 0, push: 0 };
+    if (t <= t1) return { w: 1, tau: t - W, push: 0 };
+    if (t <= t2) return { w: 1, tau: S, push: 0 };
+    if (t <= t3) return { w: 1, tau: S, push: smooth01((t - t2) / pushTime) };
+    const u = (t - t3) / R, k = smooth01(u / back);
+    return { w: 1 - smooth01((u - back) / (1 - back)), tau: S * (1 - k), push: pushTime ? 1 - k : 0 };
+  };
+
+  const torso = (w, spine, chest, push) => {
+    const spineY = tw.wind[0] * w + (tw.hit[0] - tw.wind[0]) * spine + 3 * push * P.pushAmount;
+    const chestY = tw.wind[1] * w + (tw.hit[1] - tw.wind[1]) * chest + 4 * push * P.pushAmount;
+    // 胸を回しても顔は前を向いたまま(首から上で回りを打ち消す)。
+    return { Spine: [4 + w + spine, spineY, 0], Chest: [4 + w + 3 * chest, chestY, 0], Head: [0, -(spineY + chestY), 0] };
+  };
+  const rightFree = [['RightUpperArm', 0], ['RightUpperArm', 2], ['RightLowerArm', 0]];
+  const leftFree = [['LeftUpperArm', 0], ['LeftUpperArm', 1], ['LeftUpperArm', 2], ['LeftLowerArm', 0], ['LeftLowerArm', 1]];
+
+  // 構え: 両手はグーであごの前(今の見本と同じ角度)。高さを変える時は、両手首を上下にずらした場所へ近づける。
+  let stance = {
+    ...fists, ...torso(0, 0, 0, 0),
+    RightUpperArm: [-45, 0, -10], RightLowerArm: [-125, 0, 0], LeftUpperArm: [-55, 0, 12], LeftLowerArm: [-115, 0, 0],
+  };
+  const lift = PUNCH_GUARD[P.guard];
+  if (lift) {
+    const up = new Vector3(0, lift, 0);
+    stance = { ...stance,
+      ...solver.reach(stance, 'RightHand', solver.place(stance, 'RightHand').add(up), rightFree),
+      ...solver.reach(stance, 'LeftHand', solver.place(stance, 'LeftHand').add(up), leftFree) };
+  }
+  // 左手は打つ間もあごの前(構えの手首の場所)に残す。胸と腰の回りに合わせて左腕を探す。
+  const holdTarget = solver.place(stance, 'LeftHand');
+  const holdLeft = (start, pose) => solver.reach({ ...start, ...pose }, 'LeftHand', holdTarget, leftFree);
+  const leftWind = holdLeft(stance, torso(1, 0, 0, 0));
+  const leftHit = holdLeft({ ...stance, ...leftWind }, torso(1, 1, 1, 0));
+  const leftPush = P.pushAmount ? holdLeft({ ...stance, ...leftHit }, torso(1, 1, 1, 1)) : leftHit;
+  const leftStages = [stance, { ...stance, ...leftWind }, { ...stance, ...leftHit }, { ...stance, ...leftPush }];
+
+  // 右腕: 当たる時は肩の高さで、体の真ん中へ向けて前へ(ほぼ伸び切る)。
+  const armLength = at('RightLowerArm').distanceTo(at('RightUpperArm')) + at('RightHand').distanceTo(at('RightLowerArm'));
+  const reachRight = pose => {
+    const start = { ...stance, ...pose, RightUpperArm: [-88, 0, -3], RightLowerArm: [-6, 0, 0] };
+    const shoulder = solver.place(start, 'RightUpperArm');
+    // 拳は肩の正面でなく、体の真ん中(aimX)へ届かせる。腕の伸び方は変えない。
+    const length = armLength * 0.997, side = P.aimX * size - shoulder.x;
+    const forward = Math.sqrt(length ** 2 - side ** 2);
+    return solver.reach(start, 'RightHand', shoulder.add(new Vector3(side, 0, forward)), rightFree);
+  };
+  const rightHit = reachRight(torso(1, 1, 1, 0));
+  const rightPush = P.pushAmount ? reachRight(torso(1, 1, 1, 1)) : rightHit;
+
+  const path = (list, name, ...weights) => list[0][name].map((value, index) => {
+    let result = value;
+    weights.forEach((weight, step) => { result += (list[step + 1][name][index] - list[step][name][index]) * weight; });
+    return result;
+  });
+  function poseAt(t) {
+    const { w, tau, push } = phaseAt(t);
+    const s = index => stage(index, tau);
+    const rightUpper = [stance, { ...stance, ...rightHit }, { ...stance, ...rightPush }];
+    return {
+      ...fists, ...torso(w, s(1), s(2), push),
+      RightUpperArm: path(rightUpper, 'RightUpperArm', s(3), push),
+      RightLowerArm: path(rightUpper, 'RightLowerArm', s(4), push),
+      LeftUpperArm: path(leftStages, 'LeftUpperArm', w, (s(1) + s(2)) / 2, push),
+      LeftLowerArm: path(leftStages, 'LeftLowerArm', w, (s(1) + s(2)) / 2, push),
+    };
+  }
+
+  // 脚: 横から見た股・ひざ・足首の三角形を解く。前足(左)は床の同じ場所に置いたまま、後ろ足(右)はつま先の付け根を床に付けたままかかとだけ上げる。
+  const rightLeg = legSegments(joints, 'Right'), leftLeg = legSegments(joints, 'Left');
+  const restRight = rightLeg.thigh.clone().add(rightLeg.shin), restLeft = leftLeg.thigh.clone().add(leftLeg.shin);
+  const ball = at('RightToes').sub(at('RightUpperLeg'));
+  const gap = P.gap * size;
+  const [thighR, shinR] = legLengths(rightLeg);
+  // 構えの腰: 両足の真ん中、ひざを約 32 度曲げた高さ。
+  const hz0 = restRight.z + gap / 2;
+  const reach0 = Math.sqrt(thighR ** 2 + shinR ** 2 + 2 * thighR * shinR * Math.cos(MathUtils.degToRad(32)));
+  const hy0 = restRight.y + Math.sqrt(Math.max(0, reach0 ** 2 - (gap / 2) ** 2));
+  const heelDegrees = 8 + 100 * P.hipShift;
+  function legsAt(t) {
+    const { w, tau, push } = phaseAt(t);
+    const heel = MathUtils.degToRad(heelDegrees * stage(0, tau));
+    const hips = stage(1, tau);
+    const rear = ankleAtHeelLift(restRight, ball, heel);
+    const front = restLeft.clone().add(new Vector3(0, 0, gap));
+    const hz = hz0 - 0.03 * size * w + (P.hipShift * size + 0.03 * size) * hips + 0.06 * size * P.pushAmount * push;
+    let hy = hy0 - 0.025 * size * w * (1 - hips) - 0.015 * size * hips;
+    // 脚がいっぱいに伸びて足首が届かなくならないよう、腰の高さを抑える。
+    hy = Math.min(hy, hipReachHeight(rear, rightLeg, hz, 0.965), hipReachHeight(front, leftLeg, hz, 0.965));
+    return {
+      hips: [0, hy, hz],
+      Right: plantedLegAngles('Right', rightLeg, new Vector3(0, rear.y - hy, rear.z - hz), MathUtils.radToDeg(heel)),
+      Left: plantedLegAngles('Left', leftLeg, new Vector3(0, front.y - hy, front.z - hz)),
+    };
+  }
+  return { duration, poseAt, legsAt };
+}
+
+function punchClip(body, option, height) {
+  const { joints, rig } = body;
+  const plan = punchPlan(joints, punchParams(option.name), height / 1.7);
+  const { duration } = plan;
+  // 上半身は細かいキーで作る(キーの間は 0.01 秒以上あける)。脚と腰は下で細かく焼き直す。
+  const count = Math.ceil(duration * 80);
+  const motion = { name: option.name, label: '比べる: 殴る', duration, loop: false, ease: 'linear',
+    keys: Array.from({ length: count + 1 }, (_, index) => {
+      const t = duration * index / count;
+      return { t, pose: plan.poseAt(t), hips: [0, 0, 0], ease: 'linear' };
+    }) };
+  const base = buildCustomClip(rig?.prepareCustomMotion(motion) ?? motion, body, { fps: 120 });
+  const hips = base.tracks.find(track => track.name === 'Hips.position');
+  const start = new Vector3().fromArray(hips.values);
+  const legs = new Map(['Right', 'Left'].flatMap(side => legJointNames.map(name => [side + name, []])));
+  const times = [], positions = [], rotation = new Quaternion();
+  const frames = Math.round(duration * 300);
+  for (let frame = 0; frame <= frames; frame++) {
+    const t = duration * frame / frames;
+    const state = plan.legsAt(t);
+    start.clone().add(new Vector3().fromArray(state.hips)).toArray(positions, positions.length);
+    for (const side of ['Right', 'Left']) {
+      for (const [index, angle] of state[side].entries()) {
+        const values = legs.get(side + legJointNames[index]);
+        rotation.setFromAxisAngle(xAxis, MathUtils.degToRad(angle)).toArray(values, values.length);
+      }
+    }
+    times.push(t);
+  }
+  base.tracks = base.tracks.filter(track => track !== hips && !legs.has(track.name.replace(/\.quaternion$/, '')));
+  base.tracks.push(new VectorKeyframeTrack(hips.name, times, positions),
+    ...[...legs].map(([name, values]) => new QuaternionKeyframeTrack(`${name}.quaternion`, times, values)));
   base.name = option.name;
   return rig?.prepareClip(base) ?? base;
 }
