@@ -27,8 +27,14 @@
 <body>
   <main>
     <section id="viewer" aria-label="素体の立体表示">
-      <h1>Moju スマホ版</h1>
-      <p class="gesture-hint">指１本で回す · ２本で拡大・移動</p>
+      <div id="viewer-header">
+        <h1>Moju スマホ版</h1>
+        <button id="update-button" type="button">更新</button>
+        <p id="update-status" role="status"></p>
+      </div>
+      <div id="viewer-stage">
+        <p class="gesture-hint">指１本で回す · ２本で拡大・移動</p>
+      </div>
     </section>
     <section class="transport" aria-label="動きの再生">
       <div class="play-row">
@@ -135,9 +141,53 @@
       window.__mobile.ready.catch(() => {});
       addEventListener('error', event => report(event.error ?? event.message));
       addEventListener('unhandledrejection', event => report(event.reason));
+
+      const updateButton = document.querySelector('#update-button');
+      const updateStatus = document.querySelector('#update-status');
+      let statusTimer, reloading = false;
+      const showStatus = (message, duration) => {
+        clearTimeout(statusTimer);
+        updateStatus.textContent = message;
+        if (duration) statusTimer = setTimeout(() => { updateStatus.textContent = ''; }, duration);
+      };
+      const reload = () => {
+        if (window.__mobile.hasUnsavedMotion?.() &&
+            !window.confirm('保存していない動きがあります。更新しますか？')) return;
+        reloading = true;
+        location.reload();
+      };
+      const versionModule = import('./version_check.mjs').catch(() => null);
       // 新しい版が出ていたら、覚えている古いファイルを取り直してから読み込む。
-      import('./version_check.mjs').then(module => module.refreshIfNew()).catch(() => {})
-        .then(() => import('./mobile.js')).then(module => module.start()).then(resolveReady, error => {
+      const runningVersion = versionModule.then(async module => {
+        const result = await module?.refreshIfNew({ fresh: true });
+        return result?.failed ? null : result?.version ?? null;
+      }).catch(() => null);
+      updateButton.addEventListener('click', async () => {
+        if (updateButton.disabled) return;
+        updateButton.disabled = true;
+        showStatus('確かめています…');
+        try {
+          const module = await versionModule;
+          if (typeof module?.updateMobile !== 'function') {
+            showStatus('');
+            reload();
+            return;
+          }
+          const version = await runningVersion;
+          await module.updateMobile({
+            runningHash: version?.hash ?? null,
+            hasLoadFailed: () => window.__mobile.loadFailed === true,
+            reload, showStatus,
+          });
+        } finally {
+          if (!reloading) updateButton.disabled = false;
+        }
+      });
+      runningVersion.then(async version => {
+        const module = await import('./mobile.js');
+        return module.start(version);
+      }).then(resolveReady, error => {
+        window.__mobile.loadFailed = true;
         report(error); rejectReady(error);
       });
     })();

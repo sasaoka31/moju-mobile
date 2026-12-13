@@ -15,7 +15,7 @@ import { exportGlb } from '../src/export_glb.mjs';
 import { writeSettingsFile, readSettingsFile } from '../src/settings_file.mjs';
 import { retargetCustomClips, normalizeCustomMotion } from '../src/custom_motion.mjs';
 import { buildMannequin75SampleMotions, parseAddedSamples, refreshSamples, SAMPLE_NOTES } from '../src/sample_motions_mannequin75.mjs';
-import { latestVersion, refreshIfNew } from './version_check.mjs';
+import { latestVersion } from './version_check.mjs';
 import { createPostRelay, createSentDrafts } from './post_relay.mjs';
 import { createMobileMake } from './mobile_make.js';
 import { STANDARD_NAMES, MOBILE_IMPORTED_BODY, IMPORTED_HEIGHT_INFO, defaultState, normalizeState, serializeState,
@@ -33,7 +33,7 @@ const element = (tag, text, className) => {
 };
 const pauseForPaint = () => new Promise(resolve => setTimeout(resolve, 0));
 
-export async function start() {
+export async function start(runningVersion) {
   const address = pageAddress(window.location);
   const shareUrl = $('#share-url');
   const shareStatus = $('#share-status');
@@ -100,6 +100,7 @@ export async function start() {
     return clean;
   }
   state = cleanState(state);
+  let savedCustom = JSON.stringify(state.custom);
   window.__mobile.state = state;
   window.__mobile.clipNames = () => [...allNames];
 
@@ -152,7 +153,10 @@ export async function start() {
     if (invalidate) $('#export-size').textContent = 'ファイルの大きさ: 設定変更後の作成時に表示します';
     updateExportCount();
     updateMotionCounts();
-    try { localStorage.setItem(STORAGE_KEY, serializeState(state)); }
+    try {
+      localStorage.setItem(STORAGE_KEY, serializeState(state));
+      savedCustom = JSON.stringify(state.custom);
+    }
     catch { status('このブラウザには設定を記憶できません。「設定をファイルに保存」を使ってください。'); }
   }
 
@@ -167,14 +171,15 @@ export async function start() {
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   renderer.domElement.setAttribute('aria-label', '回して見られる素体');
-  $('#viewer').append(renderer.domElement);
+  const viewerStage = $('#viewer-stage');
+  viewerStage.append(renderer.domElement);
   const controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
   controls.minDistance = 0.3;
   controls.maxDistance = 15;
   controls.touches.ONE = THREE.TOUCH.ROTATE;
   controls.touches.TWO = THREE.TOUCH.DOLLY_PAN;
-  $('#viewer').addEventListener('pointerdown', () => { $('.gesture-hint').hidden = true; }, { once: true });
+  viewerStage.addEventListener('pointerdown', () => { $('.gesture-hint').hidden = true; }, { once: true });
   let framedSize = '', framingBounds = null;
   function fitCamera(reset = false) {
     if (!context) return;
@@ -205,8 +210,8 @@ export async function start() {
     controls.update();
   }
   function resize() {
-    const width = Math.max(1, $('#viewer').clientWidth);
-    const height = Math.max(1, $('#viewer').clientHeight);
+    const width = Math.max(1, viewerStage.clientWidth);
+    const height = Math.max(1, viewerStage.clientHeight);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(width, height, false);
     camera.aspect = width / height;
@@ -217,7 +222,7 @@ export async function start() {
     }
     renderer.render(scene, camera);
   }
-  new ResizeObserver(resize).observe($('#viewer'));
+  new ResizeObserver(resize).observe(viewerStage);
   window.addEventListener('resize', resize);
   window.addEventListener('orientationchange', resize);
 
@@ -373,6 +378,7 @@ export async function start() {
     try { clip = await getClip(target, name); }
     catch (error) {
       if (request !== selectionRequest || target !== context) return;
+      window.__mobile.loadFailed = true;
       $('#current-motion').textContent = `「${labels.get(name)}」を読み込めませんでした`;
       status('動きの一覧から選び直すと、もう一度読み込みます。');
       throw error;
@@ -391,6 +397,7 @@ export async function start() {
     updatePlayButton();
     $('#play').disabled = false;
     $('#timeline').disabled = false;
+    window.__mobile.loadFailed = false;
     $('#current-motion').textContent = labels.get(name);
     status('');
   }
@@ -409,6 +416,7 @@ export async function start() {
     catch (error) {
       if (request !== bodyRequest) return;
       loadingBody = false;
+      window.__mobile.loadFailed = true;
       status('');
       throw error;
     }
@@ -426,7 +434,10 @@ export async function start() {
     resize();
     fitCamera(true);
     if (clearHistory) makeEditor.refresh({ clearHistory });
-    if (canEditPose()) makeEditor.setActive(true);
+    if (canEditPose()) {
+      makeEditor.setActive(true);
+      window.__mobile.loadFailed = false;
+    }
     else await selectMotion(state.selectedMotion);
     return request === bodyRequest;
   }
@@ -897,7 +908,7 @@ export async function start() {
     updateExportCount();
   }
   makeEditor = createMobileMake({
-    panel: $('#make-editor'), viewer: $('#viewer'), camera, controls,
+    panel: $('#make-editor'), viewer: viewerStage, camera, controls,
     getState: () => state, getBody: () => context?.body,
     getRig: () => context?.body.rig ?? null,
     renderView: () => renderer.render(scene, camera),
@@ -946,25 +957,23 @@ export async function start() {
     },
   });
   window.__mobile.make = { select: makeEditor.select, state: makeEditor.state };
+  window.__mobile.hasUnsavedMotion = () => makeEditor.hasUnsavedMotion() ||
+    savedCustom !== JSON.stringify(state.custom);
   makeEditor.refresh();
   renderBodySettings(); renderTuning(); renderMotions(); refreshFields();
   // 読めない場合も初期表示の「手元の開発版」を残し、編集を続ける。
-  let loadedHash = null;
-  fetch(new URL('../version.json', import.meta.url), { cache: 'no-store' })
-    .then(response => { if (!response.ok) throw new Error('版を読めません'); return response.json(); })
-    .then(version => {
-      if (typeof version.builtAt !== 'string' || !Number.isFinite(Date.parse(version.builtAt)) ||
-          typeof version.commit !== 'string') return;
-      $('#site-version').textContent = `版: ${version.builtAt.slice(0, 10)} (${version.commit})`;
-      if (typeof version.hash === 'string') loadedHash = version.hash;
-    }).catch(() => {});
+  const loadedHash = runningVersion?.hash;
+  if (typeof runningVersion?.builtAt === 'string' && Number.isFinite(Date.parse(runningVersion.builtAt)) &&
+      typeof runningVersion.commit === 'string') {
+    $('#site-version').textContent = `版: ${runningVersion.builtAt.slice(0, 10)} (${runningVersion.commit})`;
+  }
   // 開いたまま新しい版が出たら、画面に戻ったときに知らせ、押すと取り直して読み込み直す。
   let lastUpdateCheck = Date.now();
   document.addEventListener('visibilitychange', () => {
     if (document.hidden || Date.now() - lastUpdateCheck < 60000) return;
     lastUpdateCheck = Date.now();
     guard(async () => {
-      const version = await latestVersion({ base: new URL('../', import.meta.url) });
+      const version = await latestVersion({ fresh: true });
       if (!version || !loadedHash || version.hash === loadedHash) return;
       let banner = $('#update-banner');
       if (!banner) {
@@ -974,11 +983,7 @@ export async function start() {
         const button = document.createElement('button');
         button.type = 'button';
         button.textContent = '読み込み直す';
-        button.addEventListener('click', () => guard(async () => {
-          button.disabled = true;
-          await refreshIfNew();
-          location.reload();
-        }));
+        button.addEventListener('click', () => $('#update-button').click());
         banner.append('新しい版があります。', button);
         $('#panels').prepend(banner);
       }

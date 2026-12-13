@@ -1280,6 +1280,7 @@ export function createMakePanel({
     refresh,
     showCursor,
     hasMotion: () => !!motion(),
+    hasUnsavedMotion: () => formMode !== null || pendingValue !== null || !!gesture?.applied,
     pausePlayback,
     setTimelineHost(host) {
       if (timelineHost === host) return;
