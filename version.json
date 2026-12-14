@@ -1,9 +1,9 @@
 {
-  "builtAt": "2026-12-14T08:07:57.686Z",
-  "commit": "b058beb",
+  "builtAt": "2026-12-14T09:20:07.074Z",
+  "commit": "d1c44c7",
   "dirty": false,
-  "hash": "fdca29f2e3d557bff7764c649994cbf36c3977181a9deb4c6490428efd3d6b38",
-  "files": 57,
+  "hash": "b0adf8806e57010e525a7f61938ff4d09549f7abdfa77bdc3a234ed78bcf5664",
+  "files": 58,
   "paths": [
     ".nojekyll",
     "assets/bodies/imported/mannequin75.glb",
@@ -44,6 +44,7 @@
     "src/motion_scripts.mjs",
     "src/motion_scripts_data.mjs",
     "src/motion_todo.mjs",
+    "src/motion_todo_send.mjs",
     "src/motion_tuning.mjs",
     "src/motions.mjs",
     "src/parts_view.mjs",

@@ -8,10 +8,13 @@ const KAIJU_TOKEN_KEY = 'kaiju.binRelay.token';
 const MEMO_LIMIT = 2000;
 
 /** 送る答えの形をそろえる(どの下書きに、どれを選び、何を書いたか)。 */
-export function makeAnswer({ draft, label = '', memo = '', choice = null, at = new Date().toISOString() } = {}) {
+export function makeAnswer({ draft, label = '', memo = '', choice = null, at = new Date().toISOString(),
+  motion, body, height } = {}) {
   if (typeof draft !== 'string' || !draft) throw new Error('どの下書きへの答えか分かりません');
   return { draft, label: String(label).slice(0, 80), memo: String(memo ?? '').slice(0, MEMO_LIMIT),
-    choice: typeof choice === 'string' && choice ? choice.slice(0, 40) : null, at };
+    choice: typeof choice === 'string' && choice ? choice.slice(0, 40) : null, at,
+    ...(motion === undefined ? {} : { motion }), ...(body === undefined ? {} : { body }),
+    ...(height === undefined ? {} : { height }) };
 }
 
 export function createPostRelay({ url = RELAY_URL, fetcher = globalThis.fetch?.bind(globalThis),

@@ -15,6 +15,7 @@ import { exportGlb } from '../src/export_glb.mjs';
 import { writeSettingsFile, readSettingsFile } from '../src/settings_file.mjs';
 import { retargetCustomClips, normalizeCustomMotion } from '../src/custom_motion.mjs';
 import { MOTION_TODO, motionTodoRefs, motionTodoStatus, reconcileMotionTodo } from '../src/motion_todo.mjs';
+import { createMotionTodoSender, motionTodoAnswers, MOTION_MEMO_LIMIT, MOTION_PAIR_HELP } from '../src/motion_todo_send.mjs';
 import { sampleDraftMotion, sampleMotion } from '../src/motion_sample.mjs';
 import { buildMannequin75SampleMotions, buildMannequin75CompareClip, COMPARE_SETS,
   parseAddedSamples, refreshSamples, SAMPLE_NOTES } from '../src/sample_motions_mannequin75.mjs';
@@ -121,9 +122,15 @@ export async function start(runningVersion) {
   }
   const clearError = () => { $('#error').hidden = true; $('#error').textContent = ''; };
   const guard = task => { Promise.resolve().then(task).catch(showError); };
+  const postRelay = createPostRelay();
+  const todoSender = createMotionTodoSender(postRelay);
   const todoDetails = $('#motion-todo');
   const todoOpenKey = 'moju.mobile.motionTodo.open';
   const todoProgressKey = 'moju.mobile.motionTodo.progress';
+  const todoBatchButton = $('#motion-todo-send-all');
+  const todoBatchStatus = $('#motion-todo-send-status');
+  let todoMemoTask = null;
+  let todoSendError = null;
   let todoProgress = {};
   try {
     todoDetails.open = localStorage.getItem(todoOpenKey) !== 'false';
@@ -131,7 +138,25 @@ export async function start(runningVersion) {
   } catch { /* 初めて開いたときと同じ状態で始める。 */ }
   todoDetails.addEventListener('toggle', () => {
     try { localStorage.setItem(todoOpenKey, String(todoDetails.open)); } catch {}
+    if (todoDetails.open) renderTodo();
   });
+  todoBatchButton.addEventListener('click', () => guard(async () => {
+    const rows = motionTodoAnswers(state, todoProgress);
+    const answers = todoSender.pending(rows);
+    if (!answers.length || todoSender.busy()) return;
+    const sending = todoSender.send(answers);
+    todoBatchStatus.textContent = 'まとめて送っています…';
+    renderTodo();
+    const { sent, failed, error } = await sending;
+    const last = sent.at(-1);
+    const count = `${answers.length} 個中 ${sent.length} 個送りました${last && failed ? `（「${last.label}」まで）` : ''}。`;
+    todoBatchStatus.textContent = failed
+      ? `${count}「${failed.label}」を送れませんでした。 ${error.message}`
+      : count;
+    if (sent.some(answer => answer.draft === rows.get(todoMemoTask)?.answer.draft)) todoMemoTask = null;
+    if (sent.some(answer => answer.draft === todoSendError?.draft)) todoSendError = null;
+    renderTodo();
+  }));
   function saveTodoProgress() {
     try { localStorage.setItem(todoProgressKey, JSON.stringify(todoProgress)); } catch {}
   }
@@ -174,6 +199,57 @@ export async function start(runningVersion) {
       },
     });
   }
+  function renderTodoSend(task, answer, row, actions) {
+    const open = todoMemoTask === task.id;
+    const busy = todoSender.busy();
+    const { at, changed } = todoSender.receipt(answer);
+    const canSend = !busy && (!at || changed);
+    const formId = `motion-todo-compose-${task.id}`;
+    const openButton = element('button', 'Claude へ送る');
+    Object.assign(openButton, { id: `motion-todo-send-${task.id}`, type: 'button', disabled: !canSend });
+    openButton.setAttribute('aria-expanded', String(open));
+    openButton.setAttribute('aria-controls', formId);
+    openButton.addEventListener('click', () => {
+      todoMemoTask = open ? null : task.id;
+      renderTodo();
+      document.getElementById(open ? openButton.id : `${formId}-memo`)?.focus({ preventScroll: true });
+    });
+    actions.append(openButton);
+    if (at) {
+      const time = new Date(at).toLocaleTimeString('ja-JP');
+      row.append(element('p', `送りました（${time}）`));
+      if (changed) row.append(element('p', '送った後に直しています'));
+    }
+    const form = element('div', undefined, 'motion-todo-compose');
+    Object.assign(form, { id: formId, hidden: !open });
+    row.append(form);
+    if (!open) return;
+
+    const memo = element('textarea');
+    Object.assign(memo, { id: `${formId}-memo`, rows: 2, maxLength: MOTION_MEMO_LIMIT,
+      value: todoSender.memo(answer), disabled: busy });
+    const label = element('label', 'メモ（書かなくても送れます）');
+    label.htmlFor = memo.id;
+    memo.addEventListener('input', () => todoSender.rememberMemo(answer, memo.value));
+    const send = element('button', busy ? '送っています…' : '送る');
+    Object.assign(send, { type: 'button', disabled: !canSend || !postRelay.paired() });
+    send.addEventListener('click', () => guard(async () => {
+      const sending = todoSender.send([answer]);
+      todoSendError = null;
+      renderTodo();
+      const { sent, error } = await sending;
+      if (error) todoSendError = { draft: answer.draft, message: error.message };
+      if (sent.length && todoMemoTask === task.id) todoMemoTask = null;
+      renderTodo();
+    }));
+    form.append(label, memo, send);
+    if (!postRelay.paired()) form.append(element('p', MOTION_PAIR_HELP));
+    if (todoSendError?.draft === answer.draft) {
+      const error = element('p', `送れませんでした。 ${todoSendError.message}`);
+      error.setAttribute('role', 'alert');
+      form.append(error);
+    }
+  }
   function renderTodo() {
     const progress = reconcileMotionTodo(state.custom, todoProgress);
     if (JSON.stringify(progress) !== JSON.stringify(todoProgress)) {
@@ -181,6 +257,7 @@ export async function start(runningVersion) {
       saveTodoProgress();
     }
     const list = $('#motion-todo-list');
+    const answers = motionTodoAnswers(state, todoProgress);
     list.replaceChildren();
     const statusLabels = { pending: 'まだ', working: '作っている', done: 'できた' };
     let group, rows, done = 0;
@@ -206,7 +283,7 @@ export async function start(runningVersion) {
       if (existing) {
         if (taskStatus === 'done') done++;
         const mark = element('button', 'できた');
-        mark.id = `motion-todo-done-${task.id}`; mark.type = 'button';
+        mark.id = `motion-todo-done-${task.id}`; mark.type = 'button'; mark.disabled = todoSender.busy();
         mark.setAttribute('aria-label', `${task.label}ができた`);
         mark.setAttribute('aria-pressed', String(taskStatus === 'done'));
         mark.addEventListener('click', () => {
@@ -218,8 +295,10 @@ export async function start(runningVersion) {
         actions.append(mark);
       }
       row.append(title, element('p', task.hint), element('p', statusLabels[taskStatus]), actions);
+      if (existing) renderTodoSend(task, answers.get(task.id).answer, row, actions);
       rows.append(row);
     }
+    todoBatchButton.disabled = todoSender.busy() || !todoSender.pending(answers).length;
     $('#motion-todo-summary').textContent = `作る動きの一覧（${MOTION_TODO.length} 個中 ${done} 個できた）`;
   }
   function updateExportCount() {
@@ -767,7 +846,6 @@ export async function start(runningVersion) {
     const saved = JSON.parse(localStorage.getItem(DRAFT_MEMO_KEY));
     if (saved && typeof saved === 'object' && !Array.isArray(saved)) draftMemos = saved;
   } catch { /* 初めて。 */ }
-  const postRelay = createPostRelay();
   let postStatus = '';
   // 送ったメモを覚え、同じメモを二度送らない(書き直すとまた送れる)。
   const sentMemos = {};
@@ -1016,6 +1094,7 @@ export async function start(runningVersion) {
     makeEditor?.setActive(canEditPose());
     syncHold();
     if (name !== 'make' && editingMotion) guard(() => selectMotion(state.selectedMotion, false));
+    if (name === 'make') renderTodo();
     if (name === 'post') renderPost();
     $('#panels').scrollTop = 0;
   }
@@ -1149,6 +1228,7 @@ export async function start(runningVersion) {
         context.clips.clear();
       }
       if (catalogChanged) { refreshCatalog(); renderMotions(); }
+      else if (todoDetails.open && $('main').dataset.tab === 'make') renderTodo();
       renderOffsets(); remember();
     },
     onPose(sourceBody, motion, poseTime = 0) {

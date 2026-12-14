@@ -50,6 +50,14 @@ summary { min-height: 44px; padding: 10px 8px; line-height: 1.4; cursor: pointer
 .motion-todo-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .motion-todo-actions button { min-height: 44px; }
 .motion-todo-actions button[aria-pressed="true"] { background: #dceee4; border-color: #23765b; }
+.motion-todo-compose, .motion-todo-footer {
+  display: grid; gap: 6px; min-width: 0; overflow-wrap: anywhere;
+}
+.motion-todo-compose textarea { width: 100%; min-width: 0; max-width: 100%; font: inherit; resize: vertical; }
+.motion-todo-compose button, .motion-todo-footer button {
+  justify-self: start; min-height: 44px; max-width: 100%; white-space: normal; overflow-wrap: anywhere;
+}
+.motion-todo-footer { margin-top: 10px; }
 #make-editor .make-todo-dialog .make-dialog-message { margin: 0; }
 #make-editor .make-todo-dialog .make-check { display: flex; align-items: center; gap: 6px; min-height: 44px; }
 #make-editor .make-todo-dialog input[type="checkbox"] { width: 24px; }
