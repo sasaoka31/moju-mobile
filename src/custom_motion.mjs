@@ -1,6 +1,7 @@
 import { AnimationClip, Euler, Quaternion, QuaternionKeyframeTrack, VectorKeyframeTrack, MathUtils } from 'three';
 import { mannequinJoints } from './mannequin.mjs';
-import { clampPose, limitsFor } from './joint_limits.mjs';
+import { clampPose, DEFAULT_LIMITS, limitsFor } from './joint_limits.mjs';
+import { MANNEQUIN75_LIMITS } from './limits_mannequin75.mjs';
 import { normalizePolish, polishFrames } from './motion_polish.mjs';
 import { retargetClips } from './motions.mjs';
 import { applyFingerPose } from './skin.mjs';
@@ -15,15 +16,27 @@ const jointNames = new Set(mannequinJoints().filter(j => j.name !== 'Root').map(
 const knownJoint = name => jointNames.has(name) || (/^(Left|Right)/.test(name) && !!limitsFor(name));
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const vector = value => Array.isArray(value) && value.length === 3 && value.every(Number.isFinite);
+// 取り出した全身のポーズには Root も入る。体の種類は保存せず、どちらの体の範囲も通す。
+const wholeBody = motion => Array.isArray(motion?.keys) && motion.keys.some(key => vector(key?.pose?.Root));
+const fullLimits = { ...DEFAULT_LIMITS, ...Object.fromEntries(Object.entries(MANNEQUIN75_LIMITS).map(([name, extra]) =>
+  [name, Object.fromEntries(Object.entries(limitsFor(name)).map(([axis, [min, max]]) =>
+    [axis, extra[axis] ? [Math.min(min, extra[axis][0]), Math.max(max, extra[axis][1])] : [min, max]]))])) };
+export const motionKeyGap = motion => wholeBody(motion) ? 0.001 : MIN_KEY_GAP;
 const bound = (value, min, max) => Math.max(min, Math.min(max, value));
 const cleanName = name => (typeof name === 'string' ? name.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) : '') || 'CustomMotion';
 const copyState = state => ({ pose: Object.fromEntries(Object.entries(state.pose).map(([name, angles]) => [name, [...angles]])),
   hips: [...state.hips] });
-const cleanState = value => ({
-  pose: clampPose(Object.fromEntries(Object.entries(record(value?.pose) ? value.pose : {})
-    .filter(([name, angles]) => knownJoint(name) && vector(angles)).map(([name, angles]) => [name, [...angles]]))),
-  hips: vector(value?.hips) ? [...value.hips] : [0, 0, 0],
-});
+const positiveZero = value => value === 0 ? 0 : value;
+const cleanState = (value, full) => {
+  const pose = clampPose(Object.fromEntries(Object.entries(record(value?.pose) ? value.pose : {})
+    .filter(([name, angles]) => (knownJoint(name) || (full && name === 'Root')) && vector(angles))
+    .map(([name, angles]) => [name, [...angles]])), full ? fullLimits : DEFAULT_LIMITS);
+  const hips = vector(value?.hips) ? [...value.hips] : [0, 0, 0];
+  if (!full) return { pose, hips };
+  // 回転の変換や範囲の端で生じる -0 を、JSON に保存したときと同じ 0 にそろえる。
+  return { pose: Object.fromEntries(Object.entries(pose).map(([name, angles]) => [name, angles.map(positiveZero)])),
+    hips: hips.map(positiveZero) };
+};
 const cleanSpanEase = ({ ease, easeStrength = DEFAULT_EASE_STRENGTH }) =>
   spanEases.has(ease) && Number.isFinite(easeStrength) && easeStrength >= 0 && easeStrength <= 1
     ? { ease, easeStrength } : {};
@@ -64,19 +77,20 @@ export function normalizeCustomMotion(value) {
     loop: value.loop === true, ease: value.ease === 'linear' ? 'linear' : 'ease',
     polish: normalizePolish(value.polish),
   };
+  const full = wholeBody(value), gap = motionKeyGap(value);
   const keys = (Array.isArray(value.keys) ? value.keys : []).filter(key => record(key) && Number.isFinite(key.t))
-    .map(key => ({ t: bound(key.t, 0, result.duration), ...cleanState(key), ...cleanSpanEase(key) }))
+    .map(key => ({ t: bound(key.t, 0, result.duration), ...cleanState(key, full), ...cleanSpanEase(key) }))
     .sort((a, b) => a.t - b.t);
   if (!keys.length) return { ...defaultCustomMotion(result.name), polish: result.polish };
   if (keys.length === 1) keys.push({ t: result.duration, ...copyState(keys[0]) });
   // 有限の時間内に収まるだけ中間を残し、両端の姿勢を必ず保つ。
-  const middle = keys.slice(1, -1).slice(0, Math.floor(result.duration / MIN_KEY_GAP + 1e-8) - 1);
+  const middle = keys.slice(1, -1).slice(0, Math.floor(result.duration / gap + 1e-8) - 1);
   result.keys = [keys[0], ...middle, keys.at(-1)];
   result.keys[0].t = 0;
   result.keys.at(-1).t = result.duration;
   for (let i = 1; i < result.keys.length - 1; i++) {
-    const latest = result.duration - (result.keys.length - 1 - i) * MIN_KEY_GAP;
-    result.keys[i].t = Math.round(bound(result.keys[i].t, result.keys[i - 1].t + MIN_KEY_GAP, latest) * 1e9) / 1e9;
+    const latest = result.duration - (result.keys.length - 1 - i) * gap;
+    result.keys[i].t = Math.round(bound(result.keys[i].t, result.keys[i - 1].t + gap, latest) * 1e9) / 1e9;
   }
   return result;
 }
@@ -99,7 +113,7 @@ function interpolate(motion, time) {
   for (const name of new Set([...Object.keys(a.pose), ...Object.keys(b.pose)])) {
     const from = a.pose[name] ?? [0, 0, 0], to = b.pose[name] ?? [0, 0, 0];
     // 指は曲げと開きを補間したときも、ねじりの角度を保つ。
-    if (!jointNames.has(name)) {
+    if (name !== 'Root' && !jointNames.has(name)) {
       pose[name] = from.map((value, index) => MathUtils.lerp(value, to[index], alpha));
       continue;
     }
@@ -120,9 +134,10 @@ function checkIndex(motion, index, middleOnly = false) {
 }
 export function addMiddleKey(motion, t) {
   const result = normalizeCustomMotion(motion);
+  const gap = motionKeyGap(result);
   if (!Number.isFinite(t) || t <= 0.02 || t >= result.duration - 0.02 ||
-      result.keys.some(key => Math.abs(key.t - t) < MIN_KEY_GAP - 1e-9)) {
-    throw new Error('中間は最初・最後から0.02秒より離し、ほかのキーから0.01秒以上離してください');
+      result.keys.some(key => Math.abs(key.t - t) < gap - 1e-9)) {
+    throw new Error(`中間は最初・最後から0.02秒より離し、ほかのキーから${gap}秒以上離してください`);
   }
   result.keys.push({ t, ...interpolate(result, t) });
   result.keys.sort((a, b) => a.t - b.t);
@@ -138,17 +153,19 @@ export function moveKey(motion, index, t) {
   const result = normalizeCustomMotion(motion);
   checkIndex(result, index, true);
   if (!Number.isFinite(t)) throw new Error('時刻は有限の数にしてください');
-  result.keys[index].t = bound(t, result.keys[index - 1].t + MIN_KEY_GAP, result.keys[index + 1].t - MIN_KEY_GAP);
+  const gap = motionKeyGap(result);
+  result.keys[index].t = bound(t, result.keys[index - 1].t + gap, result.keys[index + 1].t - gap);
   return result;
 }
 export function setSpanDuration(motion, index, seconds, { shiftLater = true } = {}) {
   const result = normalizeCustomMotion(motion);
   const { keys } = result;
+  const gap = motionKeyGap(result);
   if (!Number.isInteger(index) || index < 0 || index >= keys.length - 1) {
     return { motion, error: '帯が見つかりません' };
   }
-  if (!Number.isFinite(seconds) || seconds < MIN_KEY_GAP) {
-    return { motion, error: '帯は0.01秒以上の有限の長さにしてください' };
+  if (!Number.isFinite(seconds) || seconds < gap) {
+    return { motion, error: `帯は${gap}秒以上の有限の長さにしてください` };
   }
   const right = keys[index + 1], next = keys[index + 2];
   const time = keys[index].t + seconds;
@@ -158,8 +175,8 @@ export function setSpanDuration(motion, index, seconds, { shiftLater = true } = 
   if (duration > MAX_DURATION + rounding || duration < MIN_DURATION - rounding) {
     return { motion, error: '動き全体の長さは0.2秒以上10秒以下にしてください' };
   }
-  if (!shiftLater && next && time > next.t - MIN_KEY_GAP + rounding) {
-    return { motion, error: '次のキーから0.01秒以上離してください' };
+  if (!shiftLater && next && time > next.t - gap + rounding) {
+    return { motion, error: `次のキーから${gap}秒以上離してください` };
   }
   right.t = time;
   if (shiftLater) {
@@ -172,7 +189,10 @@ export function setSpanDuration(motion, index, seconds, { shiftLater = true } = 
 export function setKeyState(motion, index, state) {
   const result = normalizeCustomMotion(motion);
   checkIndex(result, index);
-  Object.assign(result.keys[index], cleanState(state));
+  const full = wholeBody(result);
+  const clean = cleanState(state, full);
+  if (full) clean.pose.Root ??= [0, 0, 0];
+  Object.assign(result.keys[index], clean);
   return result;
 }
 
@@ -191,13 +211,19 @@ export function buildCustomClip(motion, body, { fps = 30 } = {}) {
     if (time > times.at(-1)) times.push(time);
   }
   times.push(end);
+  const keyTimes = new Map();
+  const polishedMotion = Object.values(normalized.polish).some(value => value > 0);
+  if (wholeBody(normalized) && !polishedMotion) {
+    for (const { t } of normalized.keys) keyTimes.set(Math.fround(t), t);
+    times.splice(0, times.length, ...[...new Set([...times, ...keyTimes.keys()])].sort((a, b) => a - b));
+  }
   const extraNames = (extraJoints?.map(({ name }) => name) ?? Object.keys(extraBones ?? {})).filter(knownJoint);
   const fingerTargets = Object.fromEntries(extraNames.map(name => [name, { quaternion: new Quaternion() }]));
   const rotations = new Map([...names, ...extraNames].map(name => [name, []]));
   const positions = [];
   const hipsRest = byName.get('Hips').position.map((v, axis) => v - byName.get('Root').position[axis]);
   for (let i = 0; i < times.length; i++) {
-    const state = interpolate(normalized, i === times.length - 1 ? duration : times[i]);
+    const state = interpolate(normalized, keyTimes.get(times[i]) ?? (i === times.length - 1 ? duration : times[i]));
     for (const name of names) {
       const output = rotations.get(name);
       rotation(state.pose[name] ?? [0, 0, 0]).toArray(output, output.length);
@@ -210,7 +236,7 @@ export function buildCustomClip(motion, body, { fps = 30 } = {}) {
     }
     positions.push(...state.hips.map((v, axis) => v + hipsRest[axis]));
   }
-  if (Object.values(normalized.polish).some(value => value > 0)) {
+  if (polishedMotion) {
     const frames = times.map((_, i) => ({
       rotations: new Map([...rotations].map(([name, values]) => [name, values.slice(i * 4, i * 4 + 4)])),
       hips: positions.slice(i * 3, i * 3 + 3),

@@ -5,7 +5,7 @@ import { MANNEQUIN_INFO, MANNEQUIN_PRESETS, normalizeParams, buildMannequinBody 
 import { importRiggedBody } from '../src/import_body.mjs';
 import { loadDefaultMotions } from '../src/motions.mjs';
 import { loadScriptedMotions, SCRIPT_LABELS, SCRIPT_GROUPS } from '../src/motion_scripts.mjs';
-import { loadQuaterniusSources, createQuaterniusRetargeter, QUATERNIUS_LABELS, QUATERNIUS_GROUPS } from '../src/motion_library.mjs';
+import { loadQuaterniusSources, createQuaterniusRetargeter, QUATERNIUS_LABELS, QUATERNIUS_GROUPS, RIGNIUM_MOTIONS } from '../src/motion_library.mjs';
 import { CLEARANCE_SETTINGS, KEEP_SHAPE_GROUPS, GROUND_SETTINGS, OFFSET_JOINTS, OFFSET_AXES,
   defaultTuning, normalizeTuning, retargetOptions } from '../src/motion_tuning.mjs';
 import { mannequinVolumes } from '../src/body_volumes.mjs';
@@ -14,6 +14,8 @@ import { applyFingerPose, updateHelpers, setPose } from '../src/skin.mjs';
 import { exportGlb } from '../src/export_glb.mjs';
 import { writeSettingsFile, readSettingsFile } from '../src/settings_file.mjs';
 import { retargetCustomClips, normalizeCustomMotion } from '../src/custom_motion.mjs';
+import { MOTION_TODO, motionTodoRefs, motionTodoStatus, reconcileMotionTodo } from '../src/motion_todo.mjs';
+import { sampleDraftMotion, sampleMotion } from '../src/motion_sample.mjs';
 import { buildMannequin75SampleMotions, buildMannequin75CompareClip, COMPARE_SETS,
   parseAddedSamples, refreshSamples, SAMPLE_NOTES } from '../src/sample_motions_mannequin75.mjs';
 import { createCompareHold } from '../src/compare_hold.mjs';
@@ -119,6 +121,107 @@ export async function start(runningVersion) {
   }
   const clearError = () => { $('#error').hidden = true; $('#error').textContent = ''; };
   const guard = task => { Promise.resolve().then(task).catch(showError); };
+  const todoDetails = $('#motion-todo');
+  const todoOpenKey = 'moju.mobile.motionTodo.open';
+  const todoProgressKey = 'moju.mobile.motionTodo.progress';
+  let todoProgress = {};
+  try {
+    todoDetails.open = localStorage.getItem(todoOpenKey) !== 'false';
+    todoProgress = JSON.parse(localStorage.getItem(todoProgressKey)) ?? {};
+  } catch { /* 初めて開いたときと同じ状態で始める。 */ }
+  todoDetails.addEventListener('toggle', () => {
+    try { localStorage.setItem(todoOpenKey, String(todoDetails.open)); } catch {}
+  });
+  function saveTodoProgress() {
+    try { localStorage.setItem(todoProgressKey, JSON.stringify(todoProgress)); } catch {}
+  }
+  function closeTodo() {
+    todoDetails.open = false;
+    $('#panels').scrollTop = 0;
+  }
+  function openTodoTask(task) {
+    // ゲームで使う動き(RIGNIUM_MOTIONS)は「動き」の一覧には無いが、素材には入っている。
+    const gameLabels = new Map(RIGNIUM_MOTIONS.map(motion => [motion.name, motion.label]));
+    const refs = motionTodoRefs(task, [...allNames, ...gameLabels.keys()], state.body === MOBILE_IMPORTED_BODY.id);
+    const sources = refs.map(ref => ({ ref, count: ref.times?.length ?? 9,
+      label: ref.kind === 'draft' ? 'Claude の下書き'
+        : `${ref.kind === 'game' ? '今ゲームで使っている動き' : '動きの素材'}（${gameLabels.get(ref.name) ?? labels.get(ref.name)}）` }));
+    sources.push({ label: 'まっさら（気をつけから）', count: 5 });
+    makeEditor.openNewMotion({
+      name: task.name, label: task.label, duration: task.duration, loop: task.loop, sources,
+      reservedNames: MOTION_TODO.filter(item => item !== task).map(item => item.name),
+      async create({ ref }, options) {
+        if (!canEditPose()) throw new Error('体を読み込み中です。少し待ってからお試しください。');
+        const target = context;
+        let clip;
+        if (ref && ref.kind !== 'draft') {
+          try { clip = await getClip(target, ref.name); }
+          catch { throw new Error('土台の動きを読み込めませんでした。通信を確認してお試しください。'); }
+        }
+        if (!canEditPose() || context !== target) throw new Error('体の設定が変わりました。もう一度お試しください。');
+        const sampleOptions = { ...options, body: target.body };
+        if (ref?.kind === 'draft' && target.bodyId === MOBILE_IMPORTED_BODY.id) {
+          const motion = sampleDraftMotion({ ...sampleOptions, ref, height: state.importedHeight });
+          if (motion) return motion;
+        }
+        if (ref && !clip) throw new Error('土台の動きが見つかりませんでした。別の土台を選んでください。');
+        return sampleMotion({ ...sampleOptions, clip });
+      },
+      onCreated(name) {
+        todoProgress[task.id] = { name, done: false };
+        saveTodoProgress();
+        closeTodo();
+      },
+    });
+  }
+  function renderTodo() {
+    const progress = reconcileMotionTodo(state.custom, todoProgress);
+    if (JSON.stringify(progress) !== JSON.stringify(todoProgress)) {
+      todoProgress = progress;
+      saveTodoProgress();
+    }
+    const list = $('#motion-todo-list');
+    list.replaceChildren();
+    const statusLabels = { pending: 'まだ', working: '作っている', done: 'できた' };
+    let group, rows, done = 0;
+    for (const task of MOTION_TODO) {
+      if (group !== task.group) {
+        group = task.group;
+        rows = element('ul');
+        list.append(element('h3', group), rows);
+      }
+      const { name, status: taskStatus } = motionTodoStatus(task, state.custom, todoProgress);
+      const row = element('li'), title = element('p'), actions = element('div', undefined, 'motion-todo-actions');
+      title.append(element('strong', task.label), ' ', element('span', name, 'motion-todo-name'));
+      const existing = taskStatus !== 'pending';
+      const start = element('button', existing ? '続きを作る' : '作り始める');
+      start.type = 'button';
+      start.addEventListener('click', () => {
+        if (!existing) { openTodoTask(task); return; }
+        closeTodo();
+        makeEditor.selectMotion(name);
+        $('#make-motion')?.focus();
+      });
+      actions.append(start);
+      if (existing) {
+        if (taskStatus === 'done') done++;
+        const mark = element('button', 'できた');
+        mark.id = `motion-todo-done-${task.id}`; mark.type = 'button';
+        mark.setAttribute('aria-label', `${task.label}ができた`);
+        mark.setAttribute('aria-pressed', String(taskStatus === 'done'));
+        mark.addEventListener('click', () => {
+          todoProgress[task.id] = { name, done: taskStatus !== 'done' };
+          saveTodoProgress();
+          renderTodo();
+          document.getElementById(mark.id)?.focus({ preventScroll: true });
+        });
+        actions.append(mark);
+      }
+      row.append(title, element('p', task.hint), element('p', statusLabels[taskStatus]), actions);
+      rows.append(row);
+    }
+    $('#motion-todo-summary').textContent = `作る動きの一覧（${MOTION_TODO.length} 個中 ${done} 個できた）`;
+  }
   function updateExportCount() {
     $('#export-count').textContent = `入る動き: ${exportNames(state, allNames).length} 個`;
   }
@@ -626,6 +729,7 @@ export async function start(runningVersion) {
     }
   }
   function renderMotions() {
+    renderTodo();
     $('#motion-list').replaceChildren();
     rowButtons.clear(); rowChecks.clear(); motionSections.length = 0; searchOpenStates.clear();
     quaterniusRowsShown = false;

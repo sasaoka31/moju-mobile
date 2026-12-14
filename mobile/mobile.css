@@ -37,6 +37,23 @@ input[type="checkbox"] { width: 24px; height: 24px; margin: 0; flex-shrink: 0; a
 #error { padding: 8px; border: 1px solid #a03a32; border-radius: 8px; color: #82251e; background: #fff0ed; }
 details { border: 1px solid #c4cdc5; border-radius: 8px; background: #fffefa; margin-top: 6px; min-width: 0; }
 summary { min-height: 44px; padding: 10px 8px; line-height: 1.4; cursor: pointer; overflow-wrap: anywhere; }
+.motion-todo { margin-block: 0 8px; }
+.motion-todo summary { font-weight: 700; }
+.motion-todo h3 { margin: 12px 0 6px; font-size: 1rem; }
+.motion-todo ul { display: grid; gap: 6px; list-style: none; margin: 0; padding: 0; }
+.motion-todo li {
+  display: grid; gap: 6px; min-width: 0; padding: 10px;
+  border: 1px solid #a7b5ae; border-radius: 8px; overflow-wrap: anywhere;
+}
+.motion-todo p { margin: 0; }
+.motion-todo-name { font-size: .85rem; }
+.motion-todo-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.motion-todo-actions button { min-height: 44px; }
+.motion-todo-actions button[aria-pressed="true"] { background: #dceee4; border-color: #23765b; }
+#make-editor .make-todo-dialog .make-dialog-message { margin: 0; }
+#make-editor .make-todo-dialog .make-check { display: flex; align-items: center; gap: 6px; min-height: 44px; }
+#make-editor .make-todo-dialog input[type="checkbox"] { width: 24px; }
+#make-editor .make-todo-dialog input[type="number"] { min-height: 44px; }
 .detail-content { padding: 0 8px 6px; min-width: 0; }
 .setting { padding: 4px 0 6px; border-bottom: 1px solid #dce1d9; }
 .setting:last-child { border-bottom: 0; }

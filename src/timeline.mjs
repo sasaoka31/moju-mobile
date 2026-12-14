@@ -1,8 +1,7 @@
-import { easeProgress, setSpanDuration } from './custom_motion.mjs';
+import { easeProgress, motionKeyGap, setSpanDuration } from './custom_motion.mjs';
 
 export const SHELF_DRAG_TYPE = 'application/x-moju-shelf-pose';
 export const FRAME_TIME = 1 / 30;
-const KEY_GAP = 0.01;
 const EPSILON = 1e-9;
 const DEFAULT_STRENGTH = 0.5;
 const SPAN_EASES = [
@@ -32,7 +31,8 @@ export function isMiddleKey(motion, index) {
 
 export function keyTimeBounds(motion, index) {
   if (!isMiddleKey(motion, index)) return [motion.keys[index].t, motion.keys[index].t];
-  return [roundTime(motion.keys[index - 1].t + KEY_GAP), roundTime(motion.keys[index + 1].t - KEY_GAP)];
+  const gap = motionKeyGap(motion);
+  return [roundTime(motion.keys[index - 1].t + gap), roundTime(motion.keys[index + 1].t - gap)];
 }
 
 export function boundedKeyTime(motion, index, time) {
@@ -46,7 +46,7 @@ export function poseKeyAt(motion, time, poseAtTime) {
   if (next < 0) return { motion, index: motion.keys.length - 1 };
   const left = t - motion.keys[next - 1].t;
   const right = motion.keys[next].t - t;
-  if (Math.min(left, right) < KEY_GAP - EPSILON) {
+  if (Math.min(left, right) < motionKeyGap(motion) - EPSILON) {
     return { motion, index: left <= right ? next - 1 : next };
   }
   const keys = motion.keys.slice();
@@ -242,6 +242,7 @@ export function createTimeline({
       spanEditor.hidden = selectedSpan < 0;
       if (selectedSpan >= 0) {
         const { kind, strength } = spanSettings(motion, selectedSpan);
+        durationInput.min = durationInput.step = String(motionKeyGap(motion));
         durationInput.value = spanLength(motion, selectedSpan);
         strengthInput.value = strength;
         strengthInput.disabled = kind === 'linear';
@@ -441,7 +442,7 @@ export function createTimeline({
     if (operation.scrub) guard(() => onSeek(timeFromX(event.clientX), false, false));
     else if (operation.moved && operation.resize) {
       const time = operation.startTime + (event.clientX - operation.x) * operation.secondsPerPixel;
-      marks[operation.index].style.left = percent(Math.max(time, times[operation.index - 1] + KEY_GAP));
+      marks[operation.index].style.left = percent(Math.max(time, times[operation.index - 1] + motionKeyGap(getMotion())));
     } else if (operation.moved && isMiddleKey(getMotion(), operation.index)) {
       const time = operation.startTime + timeFromX(event.clientX) - timeFromX(operation.x);
       marks[operation.index].style.left = percent(boundedKeyTime(getMotion(), operation.index, time));

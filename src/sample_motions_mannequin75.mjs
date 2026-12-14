@@ -484,12 +484,15 @@ const FINGER_TRACK = /(Thumb|Index|Middle|Ring|Little)\d\.quaternion$/;
 
 // 曲がる範囲の中で、元の向きに一番近い角度(ラジアン)を探す。
 // x・y・z を別々に切りそろえると、ひじが 90 度ねじれた所で向きが急に飛ぶので、1 つずつ何度か合わせ直す。
-function nearestInLimits(target, limits) {
+export function nearestInLimits(target, limits, outputAngles) {
   const axes = ['x', 'y', 'z'];
   const start = new Euler().setFromQuaternion(target, 'XYZ');
   const range = axes.map(axis => limits[axis].map(value => value * DEG));
   const angles = axes.map((axis, index) => MathUtils.clamp(start[axis], ...range[index]));
-  if (axes.every((axis, index) => Math.abs(start[axis] - angles[index]) <= 1e-6)) return null;
+  if (axes.every((axis, index) => Math.abs(start[axis] - angles[index]) <= 1e-6)) {
+    outputAngles?.push(...angles);
+    return null;
+  }
   const trial = new Quaternion(), euler = new Euler();
   const dot = (index, value) => {
     const next = [...angles];
@@ -508,6 +511,7 @@ function nearestInLimits(target, limits) {
       else angles[index] = Math.abs(dot(index, min)) >= Math.abs(dot(index, max)) ? min : max;
     }
   }
+  outputAngles?.push(...angles);
   return new Quaternion().setFromEuler(new Euler(...angles, 'XYZ'));
 }
 
